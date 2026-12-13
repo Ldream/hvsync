@@ -1,0 +1,5 @@
+/target/
+/hvsync_state/
+*.hvsync.tmp
+*.state.bin
+hvsync.toml

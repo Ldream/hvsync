@@ -1,0 +1,24 @@
+[package]
+name = "hvsync-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "hvsync"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+eframe.workspace = true
+hvsync-core = { path = "../hvsync-core" }
+hvsync-protocol = { path = "../hvsync-protocol" }
+raw-window-handle.workspace = true
+rfd.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tray-icon.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true

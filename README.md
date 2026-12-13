@@ -1,0 +1,63 @@
+# hvsync — Hyper-V Windows 高速工程双向同步工具
+
+专为 **Windows 宿主机 ↔ Hyper-V Windows 虚拟机双 Agent 协作** 打造的绿色单文件高速工程同步工具（Rust + egui）。
+
+## 核心特性
+
+- **双端本地 NTFS 满速编译**：不走 SMB / 虚拟盘，宿主机与 VM 各自读写本地 SSD，彻底避免 Rust `target/`、Node `node_modules/` 等海量小文件导致的编译卡顿和文件锁死。
+- **事件最前端 O(1) 过滤 + 固件白名单**：内置 Rust / Node / Python / Go / 嵌入式忽略预设，支持 `.gitignore` 与 `!` 反向白名单（例如忽略 `build/` 同时放行 `!build/**/*.bin` / `.hex` / `.elf`）。
+- **Hyper-V Socket (`AF_HYPERV`) 零配置直连**：通过 VMBus 共享内存高速直传，无需配置 IP、防火墙，不怕 Hyper-V Default Switch 重启换 IP；同时保留 TCP 通道备选。
+- **Git & Worktree 友好**：强制永不同步 `.git/**/*.lock`；短防抖批处理并按安全顺序落盘 `.git/index` / `.git/HEAD`；GUI 内提供双端路径一致性提示。
+- **绿色单文件双角色**：同一个 `hvsync.exe`，宿主机双击启动图形界面+托盘，VM 内运行 `hvsync.exe guest` 启动无头后台，配置由宿主机统一热下发。
+- **Agent 交接栅栏命令**：提供 `hvsync.exe wait` 命令，确认本机与对端所有待同步文件已 100% 原子落盘。
+- **并发冲突零丢代码**：基于 BLAKE3 轻量三向基线检测冲突，新版胜出并将旧版自动备份为 `<name>.conflict-<timestamp><ext>`。
+
+---
+
+## 快速上手
+
+### 1. 宿主机启动
+1. 直接双击运行 `hvsync.exe`（配置文件 `hvsync.toml` 会自动保存在同目录）。
+2. 首次使用点击右上角 **「🔑 一键注册 Hyper-V Socket」**（仅需一次 UAC 确认，写入 1 条 HKLM 注册表）。
+3. 点击左侧 **「+ 新增」** 配置宿主机目录与虚拟机目录，勾选语言预设，点击 **「💾 保存并热生效」**。
+
+### 2. Hyper-V 虚拟机内启动
+将同一个 `hvsync.exe` 拷贝到 Windows 虚拟机内，打开终端运行：
+
+```powershell
+# 推荐：Hyper-V Socket 零配置直连（自动拉取宿主机配置并创建目录）
+.\hvsync.exe guest
+
+# 或者：使用 TCP 备选连接宿主机
+.\hvsync.exe guest --no-hv --tcp <宿主机IP>:24719
+```
+
+> 可将 `hvsync.exe guest` 创建快捷方式放入 `shell:startup` 实现虚拟机开机自动静默连接。
+
+### 3. 双 Agent 交替干活 / 常用 CLI
+
+```powershell
+# 查看当前连接与各工程同步状态
+.\hvsync.exe status
+.\hvsync.exe status --role guest
+
+# 在 Agent 交接前执行，确保两端所有改动已 100% 落盘收敛
+.\hvsync.exe wait
+.\hvsync.exe wait my-rust-project --timeout 15
+.\hvsync.exe wait --role guest
+
+# 以无头后台模式运行宿主机引擎
+.\hvsync.exe host
+```
+
+### 4. `git worktree` 最佳实践
+- 若宿主机与 VM 路径完全一致（例如均映射到 `W:\workspace`），`git worktree` 可直接无缝共用；
+- 若路径不同，建议在仓库执行一次 `git config worktree.useRelativePaths true`（Git 2.48+），并将 worktree 建在工程内或统一相对目录下。
+
+## 从源码编译
+
+```powershell
+cargo test --workspace
+cargo build --release
+# 产物：target\release\hvsync.exe
+```

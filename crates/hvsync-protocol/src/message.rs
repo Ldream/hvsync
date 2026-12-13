@@ -1,0 +1,160 @@
+use crate::config::GuestProfileSpec;
+use serde::{Deserialize, Serialize};
+
+/// Threshold below which files are sent in a single message (512 KiB).
+pub const SMALL_FILE_THRESHOLD: usize = 512 * 1024;
+/// Chunk size for streaming larger files (256 KiB).
+pub const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PeerRole {
+    Host,
+    Guest,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMeta {
+    /// Forward-slash normalized relative path (e.g. "src/main.rs").
+    pub rel_path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime_ns: i64,
+    /// Optional BLAKE3 hash (populated when requested or already known).
+    pub hash: Option<[u8; 32]>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireMessage {
+    Hello {
+        role: PeerRole,
+        protocol_version: u32,
+        machine_name: String,
+    },
+    Ping {
+        seq: u64,
+        sent_at_ms: u64,
+    },
+    Pong {
+        seq: u64,
+        sent_at_ms: u64,
+    },
+    /// Host -> Guest: full desired list of active profiles.
+    ApplyProfiles {
+        profiles: Vec<GuestProfileSpec>,
+    },
+    /// Guest -> Host: acknowledgement after mounting/updating a profile directory.
+    ProfileAck {
+        profile_id: String,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Request full manifest of tracked files in a profile.
+    ManifestRequest {
+        profile_id: String,
+    },
+    ManifestResponse {
+        profile_id: String,
+        entries: Vec<FileMeta>,
+    },
+    /// Request BLAKE3 hashes for specific relative paths whose (size, mtime) differ.
+    HashRequest {
+        profile_id: String,
+        paths: Vec<String>,
+    },
+    HashResponse {
+        profile_id: String,
+        hashes: Vec<(String, Option<[u8; 32]>)>,
+    },
+    /// Request peer to push a specific file.
+    FilePullRequest {
+        profile_id: String,
+        rel_path: String,
+    },
+    /// Fast path for files <= SMALL_FILE_THRESHOLD.
+    FilePutSmall {
+        profile_id: String,
+        rel_path: String,
+        mtime_ns: i64,
+        hash: [u8; 32],
+        base_hash: Option<[u8; 32]>,
+        data: Vec<u8>,
+    },
+    /// Streaming transfer for larger files.
+    FilePutStart {
+        profile_id: String,
+        transfer_id: u64,
+        rel_path: String,
+        total_size: u64,
+        mtime_ns: i64,
+        hash: [u8; 32],
+        base_hash: Option<[u8; 32]>,
+    },
+    FilePutChunk {
+        profile_id: String,
+        transfer_id: u64,
+        offset: u64,
+        data: Vec<u8>,
+    },
+    FilePutEnd {
+        profile_id: String,
+        transfer_id: u64,
+    },
+    DirCreate {
+        profile_id: String,
+        rel_path: String,
+    },
+    PathDelete {
+        profile_id: String,
+        rel_path: String,
+        base_hash: Option<[u8; 32]>,
+    },
+    /// End-to-end sync barrier for `hvsync wait`.
+    SyncBarrier {
+        profile_id: Option<String>,
+        barrier_id: u64,
+    },
+    SyncBarrierAck {
+        barrier_id: u64,
+    },
+}
+
+/// Local IPC messages between CLI (`hvsync status` / `hvsync wait`) and running daemon/GUI.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcRequest {
+    Status,
+    Wait {
+        /// Optional profile name or ID; None waits for all enabled profiles.
+        profile: Option<String>,
+        timeout_ms: u64,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProfileRuntimeStatus {
+    pub id: String,
+    pub name: String,
+    pub enabled: bool,
+    pub paused: bool,
+    pub state: String,
+    pub pending_events: usize,
+    pub files_synced: u64,
+    pub bytes_synced: u64,
+    pub conflicts: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum IpcResponse {
+    Status {
+        role: PeerRole,
+        connected: bool,
+        transport_label: String,
+        peer_name: Option<String>,
+        profiles: Vec<ProfileRuntimeStatus>,
+    },
+    WaitOk {
+        elapsed_ms: u64,
+    },
+    Error {
+        message: String,
+    },
+}
