@@ -6,8 +6,18 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_HV_SERVICE_GUID: &str = "7f8e9a2c-4b51-4d3e-9a12-6c8f1e2b3d4a";
 pub const DEFAULT_TCP_LISTEN: &str = "0.0.0.0:24719";
 pub const DEFAULT_TCP_CONNECT: &str = "127.0.0.1:24719";
-/// Bumped to 2 when the authenticated Hello handshake was introduced.
-pub const PROTOCOL_VERSION: u32 = 2;
+/// Bumped to 2 when the authenticated Hello handshake was introduced, and to 3 when profile
+/// baseline path identities and explicit transfer acknowledgements were added.
+pub const PROTOCOL_VERSION: u32 = 3;
+
+/// Normalize a Windows path for identity comparison: separators, trailing separators and case
+/// must not make the same directory look like a different sync root.
+pub fn normalize_path_identity(path: &str) -> String {
+    path.trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_ascii_lowercase()
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IgnorePreset {
@@ -163,11 +173,22 @@ impl ProfileConfig {
             id: self.id.clone(),
             name: self.name.clone(),
             guest_path: self.guest_path.clone(),
+            path_identity: self.path_identity(),
             enabled: self.enabled,
             presets: self.presets.clone(),
             custom_ignores: self.custom_ignores.clone(),
             debounce_ms: self.debounce_ms,
         }
+    }
+
+    /// Stable identity of the host/guest path pair. Any change to either side must reset the
+    /// baselines on both ends so the first reconciliation only merges and never infers deletes.
+    pub fn path_identity(&self) -> String {
+        format!(
+            "host={}\nguest={}",
+            normalize_path_identity(&self.host_path),
+            normalize_path_identity(&self.guest_path)
+        )
     }
 
     /// Check whether host and guest paths differ (relevant for git worktree absolute paths).
@@ -184,6 +205,8 @@ pub struct GuestProfileSpec {
     pub id: String,
     pub name: String,
     pub guest_path: String,
+    /// Host-side identity of the host/guest path pair this profile was configured with.
+    pub path_identity: String,
     pub enabled: bool,
     pub presets: Vec<IgnorePreset>,
     pub custom_ignores: Vec<String>,

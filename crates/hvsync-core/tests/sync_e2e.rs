@@ -1,7 +1,7 @@
 use hvsync_core::{handle_ipc_request, run_guest_daemon, start_guest_engine, start_host_engine};
 use hvsync_protocol::{
-    read_message, write_message, AppConfig, IgnorePreset, IpcRequest, IpcResponse, PeerRole,
-    ProfileConfig, TransportConfig, WireMessage,
+    read_message, write_message, AppConfig, GuestProfileSpec, IgnorePreset, IpcRequest,
+    IpcResponse, PeerRole, ProfileConfig, TransportConfig, WireMessage,
 };
 use std::fs;
 use std::net::TcpListener;
@@ -1013,4 +1013,422 @@ async fn guest_with_token_rejects_an_unauthenticated_host() {
     let _ = tokio::time::timeout(Duration::from_secs(3), guest.task).await;
     host_rt.handle.shutdown();
     let _ = tokio::time::timeout(Duration::from_secs(3), host_rt.task).await;
+}
+
+async fn assert_path_remap_merges_instead_of_deleting(remap_host_path: bool) {
+    let tmp = TempDir::new().unwrap();
+    let host_old = tmp.path().join("host_old");
+    let host_new = tmp.path().join("host_new");
+    let guest_old = tmp.path().join("guest_old");
+    let guest_new = tmp.path().join("guest_new");
+    fs::create_dir_all(&host_old).unwrap();
+    fs::create_dir_all(&host_new).unwrap();
+    fs::write(host_old.join("doc.txt"), b"v1").unwrap();
+
+    let addr = free_local_addr();
+    let mut profile = ProfileConfig::new(
+        "remap",
+        host_old.to_string_lossy(),
+        guest_old.to_string_lossy(),
+    );
+    profile.debounce_ms = 40;
+    let transport = TransportConfig {
+        enable_hyperv: false,
+        enable_tcp: true,
+        tcp_listen_addr: addr.clone(),
+        tcp_connect_addr: addr.clone(),
+        auth_token: String::new(),
+        ..TransportConfig::default()
+    };
+    let host_cfg = AppConfig {
+        transport: transport.clone(),
+        profiles: vec![profile.clone()],
+        ..AppConfig::default()
+    };
+    let guest_cfg = AppConfig {
+        transport: transport.clone(),
+        profiles: Vec::new(),
+        ..AppConfig::default()
+    };
+    let host_rt = start_host_engine(host_cfg, tmp.path().join("host_state"), false);
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
+    let guest_task = tokio::spawn(async move {
+        run_guest_daemon(
+            guest_cfg,
+            tmp.path().join("guest_state"),
+            false,
+            Some(stop_rx),
+        )
+        .await
+        .unwrap();
+    });
+
+    wait_connected(&host_rt.handle, Duration::from_secs(5)).await;
+    wait_file_content(&guest_old.join("doc.txt"), b"v1", Duration::from_secs(5)).await;
+    host_rt
+        .handle
+        .wait_synced(Some("remap".into()), Duration::from_secs(8))
+        .await
+        .expect("the initial file must be acknowledged before the path is remapped");
+
+    if remap_host_path {
+        profile.host_path = host_new.to_string_lossy().into_owned();
+    } else {
+        profile.guest_path = guest_new.to_string_lossy().into_owned();
+    }
+    host_rt.handle.reload_config(AppConfig {
+        transport,
+        profiles: vec![profile],
+        ..AppConfig::default()
+    });
+
+    if remap_host_path {
+        // The old baseline must not be applied to the new host directory: the guest's file is
+        // merged into the new host root instead of being interpreted as deleted by the guest.
+        wait_file_content(&host_new.join("doc.txt"), b"v1", Duration::from_secs(10)).await;
+        assert!(
+            guest_old.join("doc.txt").is_file(),
+            "remapping host_path must not delete the guest's file"
+        );
+    } else {
+        // The guest must reset its baseline when its root changes, so its new empty directory
+        // pulls files from the host instead of the host inferring the guest deleted them.
+        wait_file_content(&guest_new.join("doc.txt"), b"v1", Duration::from_secs(10)).await;
+        assert!(
+            host_old.join("doc.txt").is_file(),
+            "remapping guest_path must not delete the host's file"
+        );
+    }
+    host_rt
+        .handle
+        .wait_synced(Some("remap".into()), Duration::from_secs(10))
+        .await
+        .expect("the merge after a path remap must converge");
+
+    host_rt.handle.shutdown();
+    let _ = stop_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(5), host_rt.task).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), guest_task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remapping_host_path_merges_instead_of_deleting_guest_files() {
+    assert_path_remap_merges_instead_of_deleting(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remapping_guest_path_merges_instead_of_deleting_host_files() {
+    assert_path_remap_merges_instead_of_deleting(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_wait_reports_a_guest_mount_failure() {
+    let tmp = TempDir::new().unwrap();
+    let host_dir = tmp.path().join("host");
+    fs::create_dir_all(&host_dir).unwrap();
+    // A file where a directory component is required makes the Guest's create_dir_all fail.
+    let blocker = tmp.path().join("blocker");
+    fs::write(&blocker, b"not a directory").unwrap();
+    let invalid_guest_path = blocker.join("sub");
+
+    let addr = free_local_addr();
+    let mut profile = ProfileConfig::new(
+        "bad-mount",
+        host_dir.to_string_lossy(),
+        invalid_guest_path.to_string_lossy(),
+    );
+    profile.debounce_ms = 40;
+    let transport = TransportConfig {
+        enable_hyperv: false,
+        enable_tcp: true,
+        tcp_listen_addr: addr.clone(),
+        tcp_connect_addr: addr.clone(),
+        auth_token: String::new(),
+        ..TransportConfig::default()
+    };
+    let host_rt = start_host_engine(
+        AppConfig {
+            transport: transport.clone(),
+            profiles: vec![profile],
+            ..AppConfig::default()
+        },
+        tmp.path().join("host_state"),
+        false,
+    );
+    let guest = start_guest_engine(
+        AppConfig {
+            transport,
+            profiles: Vec::new(),
+            ..AppConfig::default()
+        },
+        tmp.path().join("guest_state"),
+        false,
+    );
+    wait_connected(&host_rt.handle, Duration::from_secs(5)).await;
+
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(8),
+        host_rt
+            .handle
+            .wait_synced(Some("bad-mount".into()), Duration::from_secs(20)),
+    )
+    .await
+    .expect("wait must fail fast when the Guest cannot mount the profile");
+    let err = outcome.expect_err("a failed Guest mount must fail wait");
+    assert!(
+        err.to_string().contains("挂载失败"),
+        "unexpected wait failure: {err:#}"
+    );
+
+    guest.handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), guest.task).await;
+    host_rt.handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), host_rt.task).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_drops_an_unaccepted_handshake_instead_of_sending_data_forever() {
+    let tmp = TempDir::new().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+
+    // A Host stand-in that sends its Hello but never accepts the Guest by sending ApplyProfiles.
+    let host = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut rd, mut wr) = stream.into_split();
+        write_message(
+            &mut wr,
+            &WireMessage::Hello {
+                role: PeerRole::Host,
+                protocol_version: hvsync_protocol::config::PROTOCOL_VERSION,
+                machine_name: "HALF-OPEN-HOST".into(),
+                nonce: 11,
+                auth_required: false,
+                auth_proof: None,
+            },
+        )
+        .await
+        .unwrap();
+        let Ok(Ok(Some(WireMessage::Hello { .. }))) = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_message::<_, WireMessage>(&mut rd),
+        )
+        .await
+        else {
+            panic!("Guest never sent its Hello");
+        };
+
+        // Nothing else may be sent after Hello until ApplyProfiles arrives. The Guest must close
+        // this unaccepted session after the handshake timeout (5 s), not keep it open forever.
+        let start = Instant::now();
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            read_message::<_, WireMessage>(&mut rd),
+        )
+        .await
+        {
+            Ok(Ok(None)) | Ok(Err(_)) => start.elapsed(),
+            Ok(Ok(Some(_))) => {
+                // The handshake timeout is only 5 s; anything else is unexpected before
+                // ApplyProfiles and would indicate the data plane is open too early.
+                panic!("Guest sent data before the Host accepted the handshake");
+            }
+            Err(_) => panic!("Guest kept an unaccepted handshake open past the timeout"),
+        }
+    });
+
+    let cfg = AppConfig {
+        transport: TransportConfig {
+            enable_hyperv: false,
+            enable_tcp: true,
+            tcp_connect_addr: addr,
+            ..TransportConfig::default()
+        },
+        ..AppConfig::default()
+    };
+    let engine = start_guest_engine(cfg, tmp.path().join("guest_state"), false);
+    let closed_after = tokio::time::timeout(Duration::from_secs(12), host)
+        .await
+        .expect("Host stand-in timed out waiting for the Guest to close the handshake")
+        .unwrap();
+    assert!(
+        closed_after >= Duration::from_secs(3),
+        "Guest closed an unaccepted handshake too eagerly: {:?}",
+        closed_after
+    );
+
+    engine.handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), engine.task).await;
+}
+
+async fn read_file_ack(
+    rd: &mut tokio::net::tcp::OwnedReadHalf,
+    rel_path: &str,
+) -> (bool, Option<String>) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for FileAck for {rel_path}"
+        );
+        match tokio::time::timeout(remaining, read_message::<_, WireMessage>(rd)).await {
+            Ok(Ok(Some(WireMessage::FileAck {
+                rel_path: acked,
+                ok,
+                error,
+                ..
+            }))) if acked == rel_path => return (ok, error),
+            Ok(Ok(Some(_))) => continue,
+            other => panic!("unexpected state while waiting for FileAck {rel_path}: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn guest_rejects_bad_hash_and_ignored_paths_with_a_negative_file_ack() {
+    let tmp = TempDir::new().unwrap();
+    let guest_dir = tmp.path().join("guest");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let spec = GuestProfileSpec {
+        id: "p1".into(),
+        name: "profile".into(),
+        guest_path: guest_dir.to_string_lossy().into_owned(),
+        path_identity: "host=c:\\host\nguest=c:\\guest".into(),
+        enabled: true,
+        presets: Vec::new(),
+        custom_ignores: vec!["*.log".into()],
+        debounce_ms: 40,
+    };
+
+    let host = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut rd, mut wr) = stream.into_split();
+        write_message(
+            &mut wr,
+            &WireMessage::Hello {
+                role: PeerRole::Host,
+                protocol_version: hvsync_protocol::config::PROTOCOL_VERSION,
+                machine_name: "TEST-HOST".into(),
+                nonce: 21,
+                auth_required: false,
+                auth_proof: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        loop {
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                read_message::<_, WireMessage>(&mut rd),
+            )
+            .await
+            {
+                Ok(Ok(Some(WireMessage::Hello { .. }))) => break,
+                Ok(Ok(Some(_))) => continue,
+                other => panic!("Guest never sent its Hello: {other:?}"),
+            }
+        }
+        write_message(
+            &mut wr,
+            &WireMessage::ApplyProfiles {
+                profiles: vec![spec],
+            },
+        )
+        .await
+        .unwrap();
+        loop {
+            match tokio::time::timeout(
+                Duration::from_secs(3),
+                read_message::<_, WireMessage>(&mut rd),
+            )
+            .await
+            {
+                Ok(Ok(Some(WireMessage::ProfileAck {
+                    profile_id,
+                    ok,
+                    error,
+                }))) => {
+                    assert_eq!(profile_id, "p1");
+                    assert!(ok, "Guest failed to mount the profile: {error:?}");
+                    break;
+                }
+                Ok(Ok(Some(_))) => continue,
+                other => panic!("Guest never acknowledged the profile: {other:?}"),
+            }
+        }
+
+        let data = b"hello";
+        let good_hash = *blake3::hash(data).as_bytes();
+        let put = |rel_path: &str, hash: [u8; 32], data: &[u8]| WireMessage::FilePutSmall {
+            profile_id: "p1".into(),
+            rel_path: rel_path.into(),
+            mtime_ns: 123,
+            hash,
+            base_hash: None,
+            data: data.to_vec(),
+        };
+
+        // 1. A valid payload aimed at an ignored path must be rejected, not written.
+        write_message(&mut wr, &put("ignored.log", good_hash, data))
+            .await
+            .unwrap();
+        let (ok, error) = read_file_ack(&mut rd, "ignored.log").await;
+        assert!(!ok, "an ignored path must not be accepted");
+        assert!(
+            error.unwrap_or_default().contains("忽略"),
+            "the rejection should explain the ignore rule"
+        );
+
+        // 2. A payload whose bytes do not match the declared hash must be rejected.
+        write_message(&mut wr, &put("bad.txt", [0u8; 32], data))
+            .await
+            .unwrap();
+        let (ok, error) = read_file_ack(&mut rd, "bad.txt").await;
+        assert!(!ok, "a mismatched hash must not be accepted");
+        assert!(
+            error.unwrap_or_default().contains("哈希"),
+            "the rejection should mention the hash check"
+        );
+
+        // 3. A valid payload on a tracked path is applied and acknowledged positively.
+        write_message(&mut wr, &put("good.txt", good_hash, data))
+            .await
+            .unwrap();
+        let (ok, error) = read_file_ack(&mut rd, "good.txt").await;
+        assert!(ok, "a valid file must be acknowledged: {error:?}");
+    });
+
+    let cfg = AppConfig {
+        transport: TransportConfig {
+            enable_hyperv: false,
+            enable_tcp: true,
+            tcp_connect_addr: addr,
+            ..TransportConfig::default()
+        },
+        ..AppConfig::default()
+    };
+    let engine = start_guest_engine(cfg, tmp.path().join("guest_state"), false);
+    tokio::time::timeout(Duration::from_secs(15), host)
+        .await
+        .expect("Host stand-in timed out")
+        .unwrap();
+    assert!(
+        !guest_dir.join("ignored.log").exists(),
+        "ignored path must not be written"
+    );
+    assert!(
+        !guest_dir.join("bad.txt").exists(),
+        "hash-mismatched payload must not be written"
+    );
+    assert_eq!(
+        fs::read(guest_dir.join("good.txt")).unwrap(),
+        b"hello",
+        "valid payload must be stored"
+    );
+
+    engine.handle.shutdown();
+    let _ = tokio::time::timeout(Duration::from_secs(3), engine.task).await;
 }

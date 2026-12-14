@@ -315,6 +315,22 @@ pub fn save_conflict_copy(root: &Path, rel_path: &str) -> Result<Option<String>>
     Ok(Some(conflict_rel))
 }
 
+/// Save a completed temp file as a conflict copy of `rel_path` without moving the temp file.
+/// Used when the incoming (already downloaded) version loses to a newer local file.
+pub fn save_temp_conflict_copy(
+    root: &Path,
+    rel_path: &str,
+    temp_path: &Path,
+    mtime_ns: i64,
+) -> Result<String> {
+    let conflict_rel = unique_conflict_rel_path(root, rel_path)?;
+    let dst = safe_join(root, &conflict_rel)?;
+    retry_io(|| fs::copy(temp_path, &dst).map(|_| ()))
+        .with_context(|| format!("保存远端冲突副本失败: {}", dst.display()))?;
+    set_mtime_ns(&dst, mtime_ns);
+    Ok(conflict_rel)
+}
+
 #[derive(Debug, Clone)]
 struct SuppressedEntry {
     /// `Some(hash)` for remote write, `None` for remote delete.

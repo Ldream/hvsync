@@ -111,12 +111,15 @@ pub enum WireMessage {
         profile_id: String,
         transfer_id: u64,
     },
-    /// Receiver -> Sender: the content with this hash is now durably stored on the receiver,
-    /// so the sender may advance its synced baseline.
+    /// Receiver -> Sender: result of a file transfer. On success the content with this hash is
+    /// stored on the receiver and the sender may advance its synced baseline; on failure `error`
+    /// explains why the transfer was rejected.
     FileAck {
         profile_id: String,
         rel_path: String,
         hash: [u8; 32],
+        ok: bool,
+        error: Option<String>,
     },
     DirCreate {
         profile_id: String,
@@ -127,6 +130,13 @@ pub enum WireMessage {
         rel_path: String,
         base_hash: Option<[u8; 32]>,
     },
+    /// Receiver -> Sender: result of a `PathDelete`.
+    PathAck {
+        profile_id: String,
+        rel_path: String,
+        ok: bool,
+        error: Option<String>,
+    },
     /// End-to-end sync barrier for `hvsync wait`.
     SyncBarrier {
         profile_id: Option<String>,
@@ -134,6 +144,13 @@ pub enum WireMessage {
     },
     SyncBarrierAck {
         barrier_id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+    /// Guest -> Host: ask the Host to run a full reconciliation for this profile. Sent when the
+    /// Guest's file watcher reports an overflow/error and may have missed local changes.
+    ReconcileRequest {
+        profile_id: String,
     },
 }
 

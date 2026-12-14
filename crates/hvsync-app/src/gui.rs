@@ -264,6 +264,10 @@ pub(crate) fn create_tray(
 
 struct HvSyncApp {
     config: AppConfig,
+    /// Last successfully persisted configuration. UI-only toggles (for example the console
+    /// checkbox) save from this snapshot so unsaved profile/transport edits are not persisted
+    /// silently with unrelated state.
+    saved_config: AppConfig,
     config_path: PathBuf,
     handle: SyncHandle,
     tray: Option<TrayHolder>,
@@ -278,6 +282,7 @@ struct HvSyncApp {
     allow_exit: Arc<AtomicBool>,
     show_console_flag: Arc<AtomicBool>,
     dirty: bool,
+    pending_delete: Option<String>,
 }
 
 impl HvSyncApp {
@@ -299,9 +304,11 @@ impl HvSyncApp {
             .map(|p| p.custom_ignores.join("\n"))
             .unwrap_or_default();
         let hv_registered = is_service_registered(&config.transport.hyperv_service_guid);
+        let saved_config = config.clone();
 
         Self {
             config,
+            saved_config,
             config_path,
             handle,
             tray,
@@ -316,6 +323,7 @@ impl HvSyncApp {
             allow_exit,
             show_console_flag,
             dirty: false,
+            pending_delete: None,
         }
     }
 
@@ -352,6 +360,7 @@ impl HvSyncApp {
         match self.config.save(&self.config_path) {
             Ok(()) => {
                 self.handle.reload_config(self.config.clone());
+                self.saved_config = self.config.clone();
                 self.dirty = false;
                 self.set_toast("配置已保存并热生效（已下发至 VM）");
             }
@@ -447,7 +456,12 @@ impl eframe::App for HvSyncApp {
                                 println!("[{}] {}", log.timestamp, log.message);
                             }
                         }
-                        let _ = self.config.save(&self.config_path);
+                        // Persist only this preference; save from the last saved config so
+                        // unrelated unsaved edits are not committed implicitly.
+                        self.saved_config.show_console = self.config.show_console;
+                        if let Err(e) = self.saved_config.save(&self.config_path) {
+                            self.set_toast(format!("保存控制台设置失败: {}", e));
+                        }
                     }
 
                     if ui.button("📖 VM 启动指引").clicked() {
@@ -760,19 +774,7 @@ impl eframe::App for HvSyncApp {
                         self.save_and_apply();
                     }
                     if remove_this {
-                        self.config.profiles.remove(idx);
-                        self.selected_idx = if self.config.profiles.is_empty() {
-                            None
-                        } else {
-                            Some(idx.min(self.config.profiles.len() - 1))
-                        };
-                        if let Some(new_i) = self.selected_idx {
-                            self.custom_ignore_buf =
-                                self.config.profiles[new_i].custom_ignores.join("\n");
-                        } else {
-                            self.custom_ignore_buf.clear();
-                        }
-                        self.save_and_apply();
+                        self.pending_delete = Some(profile_id.clone());
                     }
                 }
             } else {
@@ -889,6 +891,61 @@ impl eframe::App for HvSyncApp {
                     ui.monospace("   hvsync.exe wait --role guest # 虚拟机侧");
                 });
             self.show_guest_help = open;
+        }
+
+        // Deleting a mapping is destructive to configuration only, but still deserves an
+        // explicit confirmation instead of a single stray click.
+        if let Some(pid) = self.pending_delete.clone() {
+            let mut open = true;
+            let mut confirm = false;
+            let mut cancel = false;
+            let profile_name = self
+                .config
+                .profiles
+                .iter()
+                .find(|p| p.id == pid)
+                .map(|p| p.name.clone());
+            egui::Window::new("确认删除工程映射")
+                .collapsible(false)
+                .resizable(false)
+                .open(&mut open)
+                .show(ctx, |ui| {
+                    if let Some(name) = &profile_name {
+                        ui.label(format!("确定删除工程映射「{}」吗？", name));
+                    } else {
+                        ui.label("该工程映射已不存在。");
+                    }
+                    ui.label("只删除配置映射，不会删除磁盘上的文件。");
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("取消").clicked() {
+                            cancel = true;
+                        }
+                        if ui.button("确认删除").clicked() {
+                            confirm = true;
+                        }
+                    });
+                });
+            if confirm {
+                if let Some(idx) = self.config.profiles.iter().position(|p| p.id == pid) {
+                    self.config.profiles.remove(idx);
+                    self.selected_idx = if self.config.profiles.is_empty() {
+                        None
+                    } else {
+                        Some(idx.min(self.config.profiles.len() - 1))
+                    };
+                    if let Some(new_i) = self.selected_idx {
+                        self.custom_ignore_buf =
+                            self.config.profiles[new_i].custom_ignores.join("\n");
+                    } else {
+                        self.custom_ignore_buf.clear();
+                    }
+                    self.save_and_apply();
+                }
+                self.pending_delete = None;
+            } else if cancel || !open {
+                self.pending_delete = None;
+            }
         }
     }
 }

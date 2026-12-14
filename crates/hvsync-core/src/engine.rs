@@ -1,7 +1,7 @@
 use crate::fs_ops::{
     atomic_write_bytes, commit_temp_file, compute_blake3, make_temp_path, metadata_mtime_ns,
-    read_file_retry, safe_delete_path, safe_join, save_conflict_copy, scan_directory,
-    unique_conflict_rel_path, EchoSuppressor,
+    read_file_retry, safe_delete_path, safe_join, save_conflict_copy, save_temp_conflict_copy,
+    scan_directory, unique_conflict_rel_path, EchoSuppressor,
 };
 use crate::ignore_rules::IgnoreMatcher;
 use crate::ipc::spawn_ipc_server;
@@ -23,7 +23,7 @@ use hvsync_protocol::{
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -43,6 +43,11 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_MISSES: u32 = 3;
 /// An accepted/connected peer must complete the Hello handshake within this time.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+/// A local send that failed transiently (usually a Windows sharing violation) is retried this
+/// many times with exponential backoff before it is logged and left for the next reconciliation.
+const MAX_SEND_RETRIES: u32 = 6;
+const SEND_RETRY_BASE: Duration = Duration::from_millis(250);
+const SEND_RETRY_MAX: Duration = Duration::from_secs(8);
 
 type RepaintCb = Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>>;
 type DeferredWait = (
@@ -69,6 +74,40 @@ enum WaitState {
     Idle,
     Busy,
     NotFound,
+    PeerFailed,
+}
+
+#[derive(Debug)]
+enum SendOutcome {
+    /// A message was queued or the path was handled (including valid no-op cases such as echo
+    /// suppression, an ignored path, or a deletion message).
+    Handled,
+    /// The local file could not be read/hashed/sent right now; the caller should retry later.
+    Retryable(String),
+}
+
+#[derive(Debug)]
+enum ApplyOutcome {
+    /// The incoming content is now stored at the target (or was already identical).
+    Applied,
+    /// The incoming content lost to a newer local file and was saved as a conflict copy; the local
+    /// version is being pushed back, so the sender must stop waiting for this path.
+    Superseded,
+    /// Nothing was written; the sender should retry or surface the error.
+    Rejected(String),
+}
+
+#[derive(Debug, Clone)]
+enum PeerMount {
+    Pending,
+    Mounted,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+struct RetryEntry {
+    attempts: u32,
+    due: Instant,
 }
 
 struct PendingBarrier {
@@ -240,6 +279,7 @@ struct ActiveProfile {
     matcher: Arc<IgnoreMatcher>,
     suppressor: Arc<EchoSuppressor>,
     baseline: BaselineIndex,
+    baseline_fingerprint: String,
     state_path: PathBuf,
     watcher: Option<ProfileWatcher>,
     state_label: String,
@@ -247,6 +287,9 @@ struct ActiveProfile {
     bytes_synced: u64,
     conflicts: usize,
     reconciling: bool,
+    /// Host-side view of whether the Guest mounted this profile. Only the Host drives
+    /// reconciliation and `wait`, so the Guest starts as Mounted.
+    peer_mount: PeerMount,
     /// Files sent in the current session, awaiting a `FileAck`. Lets the ack path confirm an
     /// untouched local file from its (size, mtime) instead of re-hashing it on the event loop.
     sent_files: HashMap<String, SentFile>,
@@ -257,6 +300,7 @@ struct SentFile {
     size: u64,
     mtime_ns: i64,
     hash: [u8; 32],
+    is_large: bool,
 }
 
 impl ActiveProfile {
@@ -265,11 +309,12 @@ impl ActiveProfile {
         state_dir: &Path,
         batch_tx: &mpsc::UnboundedSender<WatchBatch>,
         previously_paused: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<String>)> {
         let matcher = Arc::new(IgnoreMatcher::build(&cfg.presets, &cfg.custom_ignores)?);
         let root = PathBuf::from(&cfg.host_path);
         let state_path = BaselineIndex::state_file_path(state_dir, "host", &cfg.id);
-        let baseline = BaselineIndex::load(&state_path);
+        let fingerprint = cfg.path_identity();
+        let loaded = BaselineIndex::load(&state_path, &fingerprint);
         let mut active = Self {
             id: cfg.id.clone(),
             name: cfg.name.clone(),
@@ -279,7 +324,8 @@ impl ActiveProfile {
             debounce_ms: cfg.debounce_ms,
             matcher,
             suppressor: Arc::new(EchoSuppressor::default()),
-            baseline,
+            baseline: loaded.index,
+            baseline_fingerprint: fingerprint,
             state_path,
             watcher: None,
             state_label: if cfg.enabled {
@@ -291,26 +337,35 @@ impl ActiveProfile {
             bytes_synced: 0,
             conflicts: 0,
             reconciling: false,
+            peer_mount: PeerMount::Pending,
             sent_files: HashMap::new(),
         };
+        if loaded.was_reset {
+            active.save_baseline();
+        }
         if active.enabled && !active.paused {
             active.ensure_watcher(batch_tx);
         }
-        Ok(active)
+        Ok((active, loaded.notice))
     }
 
     fn from_guest_spec(
         spec: &GuestProfileSpec,
         state_dir: &Path,
         batch_tx: &mpsc::UnboundedSender<WatchBatch>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<String>)> {
         let matcher = Arc::new(IgnoreMatcher::build(&spec.presets, &spec.custom_ignores)?);
         let root = PathBuf::from(&spec.guest_path);
         if spec.enabled && !root.exists() {
             fs::create_dir_all(&root)?;
         }
         let state_path = BaselineIndex::state_file_path(state_dir, "guest", &spec.id);
-        let baseline = BaselineIndex::load(&state_path);
+        let fingerprint = if spec.path_identity.is_empty() {
+            format!("guest={}", spec.guest_path)
+        } else {
+            spec.path_identity.clone()
+        };
+        let loaded = BaselineIndex::load(&state_path, &fingerprint);
         let mut active = Self {
             id: spec.id.clone(),
             name: spec.name.clone(),
@@ -320,7 +375,8 @@ impl ActiveProfile {
             debounce_ms: spec.debounce_ms,
             matcher,
             suppressor: Arc::new(EchoSuppressor::default()),
-            baseline,
+            baseline: loaded.index,
+            baseline_fingerprint: fingerprint,
             state_path,
             watcher: None,
             state_label: if spec.enabled {
@@ -332,12 +388,16 @@ impl ActiveProfile {
             bytes_synced: 0,
             conflicts: 0,
             reconciling: false,
+            peer_mount: PeerMount::Mounted,
             sent_files: HashMap::new(),
         };
+        if loaded.was_reset {
+            active.save_baseline();
+        }
         if active.enabled {
             active.ensure_watcher(batch_tx);
         }
-        Ok(active)
+        Ok((active, loaded.notice))
     }
 
     fn ensure_watcher(&mut self, batch_tx: &mpsc::UnboundedSender<WatchBatch>) {
@@ -400,7 +460,10 @@ impl ActiveProfile {
     }
 
     fn save_baseline(&self) {
-        if let Err(e) = self.baseline.save(&self.state_path) {
+        if let Err(e) = self
+            .baseline
+            .save(&self.state_path, &self.baseline_fingerprint)
+        {
             tracing::error!("保存同步基线失败 ({}): {}", self.state_path.display(), e);
         }
     }
@@ -417,12 +480,14 @@ struct IncomingTransfer {
     mtime_ns: i64,
     base_hash: Option<[u8; 32]>,
     bytes_written: u64,
+    generation: u64,
 }
 
 struct PendingReconcile {
     host_map: HashMap<String, FileMeta>,
     guest_map: HashMap<String, FileMeta>,
     host_hashes: HashMap<String, [u8; 32]>,
+    generation: u64,
 }
 
 struct SharedState {
@@ -445,7 +510,16 @@ struct SharedState {
     incoming_barriers: Vec<(u64, Option<String>)>,
     /// Handshake state for the current wire session.
     session_ready: bool,
+    /// Data-plane readiness. On the Host this is true once the Guest passed authentication; on
+    /// the Guest it flips only when the Host sends the first `ApplyProfiles`, proving the proof
+    /// was accepted. Local changes and `wait` must not run before this is true.
+    data_ready: bool,
     session_nonce: u64,
+    /// Bumped whenever profiles are replaced or invalidated. Work tagged with an older generation
+    /// (reconcile plans, incoming transfers) is discarded rather than applied to new directories.
+    config_generation: u64,
+    /// Local send failures waiting for a retry.
+    retries: HashMap<(String, String), RetryEntry>,
 }
 
 impl SharedState {
@@ -474,7 +548,10 @@ impl SharedState {
             pending_barriers: HashMap::new(),
             incoming_barriers: Vec::new(),
             session_ready: false,
+            data_ready: false,
             session_nonce: 0,
+            config_generation: 1,
+            retries: HashMap::new(),
         }
     }
 
@@ -562,22 +639,57 @@ impl SharedState {
     /// reconcile hashes, received barriers, and waiters whose ack can never arrive.
     fn end_session(&mut self, reason: &str) {
         self.session_ready = false;
+        self.data_ready = false;
         self.incoming_barriers.clear();
-        for (_, t) in self.incoming_transfers.drain() {
-            drop(t.file);
-            let _ = fs::remove_file(&t.temp_path);
-        }
-        for pid in self.pending_reconciles.drain().map(|(pid, _)| pid) {
-            if let Some(p) = self.profiles.get_mut(&pid) {
-                p.reconciling = false;
-            }
-        }
+        self.abort_incoming_transfers(None);
+        self.cancel_reconciles(None);
+        self.retries.clear();
         for p in self.profiles.values_mut() {
             p.sent_files.clear();
+            p.peer_mount = PeerMount::Pending;
         }
         for (_, barrier) in self.pending_barriers.drain() {
             let _ = barrier.reply.send(Err(anyhow!("{}", reason)));
         }
+    }
+
+    fn abort_incoming_transfers(&mut self, profile_filter: Option<&str>) {
+        let ids: Vec<u64> = self
+            .incoming_transfers
+            .iter()
+            .filter(|(_, t)| profile_filter.is_none_or(|pid| pid == t.profile_id))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            if let Some(t) = self.incoming_transfers.remove(&id) {
+                drop(t.file);
+                let _ = fs::remove_file(&t.temp_path);
+            }
+        }
+    }
+
+    fn cancel_reconciles(&mut self, profile_filter: Option<&str>) {
+        let ids: Vec<String> = self
+            .pending_reconciles
+            .keys()
+            .filter(|pid| profile_filter.is_none_or(|filter| filter == pid.as_str()))
+            .cloned()
+            .collect();
+        for pid in ids {
+            self.pending_reconciles.remove(&pid);
+            if let Some(p) = self.profiles.get_mut(&pid) {
+                p.reconciling = false;
+            }
+        }
+    }
+
+    fn clear_retries(&mut self, profile_filter: Option<&str>) {
+        self.retries
+            .retain(|(pid, _), _| profile_filter.is_none_or(|filter| filter != pid.as_str()));
+    }
+
+    fn bump_config_generation(&mut self) {
+        self.config_generation = self.config_generation.wrapping_add(1);
     }
 
     fn load_host_profiles(&mut self, cfg: AppConfig, batch_tx: &mpsc::UnboundedSender<WatchBatch>) {
@@ -596,13 +708,20 @@ impl SharedState {
         for p in self.profiles.values() {
             p.save_baseline();
         }
+        self.bump_config_generation();
+        self.abort_incoming_transfers(None);
+        self.cancel_reconciles(None);
+        self.clear_retries(None);
         self.profiles.clear();
         self.profile_order.clear();
 
         for pcfg in &cfg.profiles {
             let paused = old_paused.get(&pcfg.id).copied().unwrap_or(false);
             match ActiveProfile::from_host_cfg(pcfg, &self.state_dir, batch_tx, paused) {
-                Ok(mut active) => {
+                Ok((mut active, baseline_notice)) => {
+                    if let Some(notice) = baseline_notice {
+                        self.log(LogLevel::Warn, format!("[{}] {}", pcfg.name, notice));
+                    }
                     if let Some((f, b, c)) = old_stats.get(&pcfg.id) {
                         active.files_synced = *f;
                         active.bytes_synced = *b;
@@ -639,6 +758,10 @@ impl SharedState {
         for p in self.profiles.values() {
             p.save_baseline();
         }
+        self.bump_config_generation();
+        self.abort_incoming_transfers(None);
+        self.cancel_reconciles(None);
+        self.clear_retries(None);
         self.profiles.clear();
         self.profile_order.clear();
 
@@ -647,7 +770,10 @@ impl SharedState {
             let id = spec.id.clone();
             let name = spec.name.clone();
             match ActiveProfile::from_guest_spec(&spec, &self.state_dir, batch_tx) {
-                Ok(mut active) => {
+                Ok((mut active, baseline_notice)) => {
+                    if let Some(notice) = baseline_notice {
+                        self.log(LogLevel::Warn, format!("[{}] 虚拟机端: {}", name, notice));
+                    }
                     if let Some((f, b, c)) = old_stats.get(&spec.id) {
                         active.files_synced = *f;
                         active.bytes_synced = *b;
@@ -684,7 +810,10 @@ impl SharedState {
         }
     }
 
-    async fn push_profiles_to_guest(&self, out_tx: &mpsc::Sender<WireMessage>) {
+    async fn push_profiles_to_guest(&mut self, out_tx: &mpsc::Sender<WireMessage>) {
+        for p in self.profiles.values_mut() {
+            p.peer_mount = PeerMount::Pending;
+        }
         let specs: Vec<GuestProfileSpec> = self
             .config
             .profiles
@@ -710,41 +839,36 @@ impl SharedState {
         rel_path: &str,
         out_tx: &mpsc::Sender<WireMessage>,
         check_echo: bool,
-    ) {
+    ) -> SendOutcome {
         if self.global_paused {
-            return;
+            return SendOutcome::Handled;
         }
-        let (root, pname, direction, matcher, suppressor) = {
+        let (root, matcher, suppressor) = {
             let Some(prof) = self.profiles.get(profile_id) else {
-                return;
+                return SendOutcome::Handled;
             };
             if !prof.enabled || prof.paused {
-                return;
+                return SendOutcome::Handled;
             }
             (
                 prof.root.clone(),
-                prof.name.clone(),
-                match self.role {
-                    PeerRole::Host => SyncDirection::HostToGuest,
-                    PeerRole::Guest => SyncDirection::GuestToHost,
-                },
                 Arc::clone(&prof.matcher),
                 Arc::clone(&prof.suppressor),
             )
         };
         let Ok(abs_path) = safe_join(&root, rel_path) else {
-            return;
+            return SendOutcome::Handled;
         };
 
         match fs::symlink_metadata(&abs_path) {
-            Err(_) => {
+            Err(e) if e.kind() == ErrorKind::NotFound => {
                 // Deletion events arrive after the path is gone, so the watcher may not know
                 // that it used to be a directory. Never propagate deletes for ignored paths.
                 if matcher.is_ignored(rel_path, false) || matcher.is_ignored(rel_path, true) {
-                    return;
+                    return SendOutcome::Handled;
                 }
                 if check_echo && suppressor.should_suppress_delete(rel_path) {
-                    return;
+                    return SendOutcome::Handled;
                 }
                 let base_hash = self
                     .profiles
@@ -760,43 +884,55 @@ impl SharedState {
                     .await
                     .is_err()
                 {
-                    return;
+                    return SendOutcome::Retryable("发送删除消息失败：发送通道已关闭".into());
                 }
-                if let Some(prof) = self.profiles.get_mut(profile_id) {
-                    prof.baseline.remove(rel_path);
-                    prof.baseline.remove_prefix(rel_path);
-                    prof.files_synced += 1;
-                }
-                self.record_activity(profile_id, &pname, rel_path, direction, "删除", 0);
+                // Baseline and counters advance only when the receiver acknowledges the delete.
+                SendOutcome::Handled
+            }
+            Err(e) => {
+                // A transient access error must not be mistaken for a deletion.
+                SendOutcome::Retryable(format!("读取 {} 的元数据失败: {}", rel_path, e))
             }
             Ok(meta) => {
                 if meta.file_type().is_symlink() {
-                    return;
+                    return SendOutcome::Handled;
                 }
                 if meta.is_dir() {
                     if matcher.is_ignored(rel_path, true) {
-                        return;
+                        return SendOutcome::Handled;
                     }
-                    let _ = out_tx
+                    if out_tx
                         .send(WireMessage::DirCreate {
                             profile_id: profile_id.to_string(),
                             rel_path: rel_path.to_string(),
                         })
-                        .await;
-                    return;
+                        .await
+                        .is_err()
+                    {
+                        return SendOutcome::Retryable(
+                            "发送目录创建消息失败：发送通道已关闭".into(),
+                        );
+                    }
+                    return SendOutcome::Handled;
                 }
                 if matcher.is_ignored(rel_path, false) {
-                    return;
+                    return SendOutcome::Handled;
                 }
 
                 let size = meta.len();
                 let mtime_ns = metadata_mtime_ns(&meta);
-                let Ok(hash) = compute_blake3(&abs_path) else {
-                    return;
+                let hash = match compute_blake3(&abs_path) {
+                    Ok(hash) => hash,
+                    Err(e) => {
+                        return SendOutcome::Retryable(format!(
+                            "计算 {} 的哈希失败: {}",
+                            rel_path, e
+                        ));
+                    }
                 };
 
                 if check_echo && suppressor.should_suppress_write(rel_path, &hash) {
-                    return;
+                    return SendOutcome::Handled;
                 }
 
                 let base_entry = self
@@ -808,16 +944,28 @@ impl SharedState {
                 if check_echo {
                     if let Some(base) = &base_entry {
                         if base.hash == hash {
-                            return;
+                            return SendOutcome::Handled;
                         }
                     }
                 }
                 let base_hash = base_entry.map(|b| b.hash);
 
                 if size as usize <= SMALL_FILE_THRESHOLD {
-                    let Ok(data) = read_file_retry(&abs_path) else {
-                        return;
+                    let data = match read_file_retry(&abs_path) {
+                        Ok(data) => data,
+                        Err(e) => {
+                            return SendOutcome::Retryable(format!(
+                                "读取小文件 {} 失败: {}",
+                                rel_path, e
+                            ));
+                        }
                     };
+                    if data.len() > SMALL_FILE_THRESHOLD {
+                        return SendOutcome::Retryable(format!(
+                            "文件 {} 在读取期间超过小文件阈值，将改用流式传输重试",
+                            rel_path
+                        ));
+                    }
                     let real_hash = *blake3::hash(&data).as_bytes();
                     let real_size = data.len() as u64;
                     if out_tx
@@ -832,26 +980,29 @@ impl SharedState {
                         .await
                         .is_err()
                     {
-                        return;
+                        return SendOutcome::Retryable("发送小文件失败：发送通道已关闭".into());
                     }
                     if let Some(prof) = self.profiles.get_mut(profile_id) {
-                        prof.files_synced += 1;
-                        prof.bytes_synced += real_size;
                         prof.sent_files.insert(
                             rel_path.to_string(),
                             SentFile {
                                 size: real_size,
                                 mtime_ns,
                                 hash: real_hash,
+                                is_large: false,
                             },
                         );
                     }
-                    self.record_activity(
-                        profile_id, &pname, rel_path, direction, "同步", real_size,
-                    );
+                    SendOutcome::Handled
                 } else {
-                    let Ok(mut file) = File::open(&abs_path) else {
-                        return;
+                    let mut file = match File::open(&abs_path) {
+                        Ok(file) => file,
+                        Err(e) => {
+                            return SendOutcome::Retryable(format!(
+                                "打开大文件 {} 失败: {}",
+                                rel_path, e
+                            ));
+                        }
                     };
                     let transfer_id = self.next_transfer_id;
                     self.next_transfer_id += 1;
@@ -869,7 +1020,20 @@ impl SharedState {
                         .await
                         .is_err()
                     {
-                        return;
+                        return SendOutcome::Retryable(
+                            "发送大文件起始消息失败：发送通道已关闭".into(),
+                        );
+                    }
+                    if let Some(prof) = self.profiles.get_mut(profile_id) {
+                        prof.sent_files.insert(
+                            rel_path.to_string(),
+                            SentFile {
+                                size,
+                                mtime_ns,
+                                hash,
+                                is_large: true,
+                            },
+                        );
                     }
 
                     let mut buf = vec![0u8; STREAM_CHUNK_SIZE];
@@ -889,18 +1053,47 @@ impl SharedState {
                                     .await
                                     .is_err()
                                 {
-                                    return;
+                                    let _ = out_tx
+                                        .send(WireMessage::FilePutAbort {
+                                            profile_id: profile_id.to_string(),
+                                            transfer_id,
+                                        })
+                                        .await;
+                                    if let Some(prof) = self.profiles.get_mut(profile_id) {
+                                        if prof
+                                            .sent_files
+                                            .get(rel_path)
+                                            .is_some_and(|sent| sent.hash == hash)
+                                        {
+                                            prof.sent_files.remove(rel_path);
+                                        }
+                                    }
+                                    return SendOutcome::Retryable(
+                                        "发送大文件分块失败：发送通道已关闭".into(),
+                                    );
                                 }
                                 offset += n as u64;
                             }
-                            Err(_) => {
+                            Err(e) => {
                                 let _ = out_tx
                                     .send(WireMessage::FilePutAbort {
                                         profile_id: profile_id.to_string(),
                                         transfer_id,
                                     })
                                     .await;
-                                return;
+                                if let Some(prof) = self.profiles.get_mut(profile_id) {
+                                    if prof
+                                        .sent_files
+                                        .get(rel_path)
+                                        .is_some_and(|sent| sent.hash == hash)
+                                    {
+                                        prof.sent_files.remove(rel_path);
+                                    }
+                                }
+                                return SendOutcome::Retryable(format!(
+                                    "读取大文件 {} 失败: {}",
+                                    rel_path, e
+                                ));
                             }
                         }
                     }
@@ -911,7 +1104,19 @@ impl SharedState {
                                 transfer_id,
                             })
                             .await;
-                        return;
+                        if let Some(prof) = self.profiles.get_mut(profile_id) {
+                            if prof
+                                .sent_files
+                                .get(rel_path)
+                                .is_some_and(|sent| sent.hash == hash)
+                            {
+                                prof.sent_files.remove(rel_path);
+                            }
+                        }
+                        return SendOutcome::Retryable(format!(
+                            "大文件 {} 在传输期间发生变化 (期望 {} 字节, 实际 {})",
+                            rel_path, size, offset
+                        ));
                     }
                     if out_tx
                         .send(WireMessage::FilePutEnd {
@@ -921,35 +1126,107 @@ impl SharedState {
                         .await
                         .is_err()
                     {
-                        return;
-                    }
-                    if let Some(prof) = self.profiles.get_mut(profile_id) {
-                        prof.files_synced += 1;
-                        prof.bytes_synced += offset;
-                        prof.sent_files.insert(
-                            rel_path.to_string(),
-                            SentFile {
-                                size: offset,
-                                mtime_ns,
-                                hash,
-                            },
+                        if let Some(prof) = self.profiles.get_mut(profile_id) {
+                            if prof
+                                .sent_files
+                                .get(rel_path)
+                                .is_some_and(|sent| sent.hash == hash)
+                            {
+                                prof.sent_files.remove(rel_path);
+                            }
+                        }
+                        return SendOutcome::Retryable(
+                            "发送大文件结束消息失败：发送通道已关闭".into(),
                         );
                     }
-                    self.record_activity(
-                        profile_id,
-                        &pname,
-                        rel_path,
-                        direction,
-                        "大文件同步",
-                        offset,
-                    );
+                    SendOutcome::Handled
                 }
             }
         }
     }
 
-    /// Apply an incoming small-file payload. Returns `true` when the received content is now
-    /// stored locally (or was already identical), so the sender can be acknowledged.
+    /// Send a local path and feed transient failures into the retry queue. A successful dispatch
+    /// clears any pending retry for the path; counters advance only after the peer acknowledges.
+    async fn send_tracked(
+        &mut self,
+        profile_id: &str,
+        rel_path: &str,
+        out_tx: &mpsc::Sender<WireMessage>,
+        check_echo: bool,
+    ) {
+        match self
+            .send_local_path(profile_id, rel_path, out_tx, check_echo)
+            .await
+        {
+            SendOutcome::Handled => {
+                self.retries
+                    .remove(&(profile_id.to_string(), rel_path.to_string()));
+            }
+            SendOutcome::Retryable(error) => {
+                self.log(
+                    LogLevel::Warn,
+                    format!("发送 {} 失败，稍后重试: {}", rel_path, error),
+                );
+                self.schedule_retry(profile_id, rel_path, &error);
+            }
+        }
+    }
+
+    fn schedule_retry(&mut self, profile_id: &str, rel_path: &str, error: &str) {
+        let key = (profile_id.to_string(), rel_path.to_string());
+        let previous = self.retries.get(&key).map(|r| r.attempts).unwrap_or(0);
+        if previous >= MAX_SEND_RETRIES {
+            self.retries.remove(&key);
+            self.log(
+                LogLevel::Error,
+                format!(
+                    "文件 {} 连续发送失败 {} 次，已放弃自动重试（下一次对账会再次尝试）: {}",
+                    rel_path, previous, error
+                ),
+            );
+            return;
+        }
+        let attempts = previous + 1;
+        let shift = (attempts - 1).min(10);
+        let delay = SEND_RETRY_BASE
+            .saturating_mul(1u32 << shift)
+            .min(SEND_RETRY_MAX);
+        self.retries.insert(
+            key,
+            RetryEntry {
+                attempts,
+                due: Instant::now() + delay,
+            },
+        );
+    }
+
+    /// Retry local send failures whose backoff has elapsed. Called from the engine tick only while
+    /// the session is data-ready.
+    async fn run_due_retries(&mut self, out_tx: &mpsc::Sender<WireMessage>) {
+        let now = Instant::now();
+        let keys: Vec<(String, String)> = self
+            .retries
+            .iter()
+            .filter(|(_, entry)| entry.due <= now)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in keys {
+            if !self.profiles.contains_key(&key.0) {
+                self.retries.remove(&key);
+                continue;
+            }
+            // Keep the attempt count while sending, but make sure the entry cannot be picked up
+            // again until this attempt finishes and either clears or reschedules it.
+            if let Some(entry) = self.retries.get_mut(&key) {
+                entry.due = now + SEND_RETRY_MAX;
+            }
+            self.send_tracked(&key.0, &key.1, out_tx, true).await;
+        }
+    }
+
+    /// Apply an incoming small-file payload and report whether the sender can treat the path as
+    /// handled. Receiver-side checks (enabled state, ignore rules, content hash, conflict backup)
+    /// all run before anything is overwritten.
     #[allow(clippy::too_many_arguments)]
     async fn apply_remote_file_bytes(
         &mut self,
@@ -960,13 +1237,13 @@ impl SharedState {
         base_hash: Option<[u8; 32]>,
         data: &[u8],
         out_tx: &mpsc::Sender<WireMessage>,
-    ) -> bool {
-        let (root, direction) = {
+    ) -> ApplyOutcome {
+        let (root, direction, matcher) = {
             let Some(prof) = self.profiles.get(profile_id) else {
-                return false;
+                return ApplyOutcome::Rejected("未找到同步工程映射".into());
             };
             if !prof.enabled || prof.paused {
-                return false;
+                return ApplyOutcome::Rejected("目标工程已暂停或禁用".into());
             }
             (
                 prof.root.clone(),
@@ -974,63 +1251,102 @@ impl SharedState {
                     PeerRole::Host => SyncDirection::GuestToHost,
                     PeerRole::Guest => SyncDirection::HostToGuest,
                 },
+                Arc::clone(&prof.matcher),
             )
         };
         let Ok(target) = safe_join(&root, rel_path) else {
-            return false;
+            return ApplyOutcome::Rejected(format!("非法相对路径: {}", rel_path));
         };
+        if matcher.is_ignored(rel_path, false) {
+            return ApplyOutcome::Rejected(format!("路径被接收端忽略规则排除: {}", rel_path));
+        }
+        let actual_hash = *blake3::hash(data).as_bytes();
+        if actual_hash != hash {
+            return ApplyOutcome::Rejected(format!("内容哈希校验失败: {}", rel_path));
+        }
 
         // Conflict check against local disk if file exists
-        let mut keep_local_backup: Option<String> = None;
         let mut overwrite_backup: Option<String> = None;
         if target.is_file() {
-            if let Ok(local_hash) = compute_blake3(&target) {
-                if local_hash == hash {
-                    // Already identical!
-                    if let Some(prof) = self.profiles.get_mut(profile_id) {
-                        prof.baseline.upsert(
-                            rel_path.to_string(),
-                            BaselineEntry {
-                                size: data.len() as u64,
-                                mtime_ns,
-                                hash,
-                            },
-                        );
-                    }
-                    return true;
+            let local_hash = match compute_blake3(&target) {
+                Ok(hash) => hash,
+                Err(e) => {
+                    return ApplyOutcome::Rejected(format!(
+                        "读取本地文件计算哈希失败 ({}): {}",
+                        rel_path, e
+                    ));
                 }
-                let base_matches_local = self
-                    .profiles
-                    .get(profile_id)
-                    .and_then(|p| p.baseline.get(rel_path))
-                    .map(|b| b.hash == local_hash)
-                    .unwrap_or(false)
-                    || base_hash == Some(local_hash);
+            };
+            if local_hash == hash {
+                // Already identical!
+                if let Some(prof) = self.profiles.get_mut(profile_id) {
+                    prof.baseline.upsert(
+                        rel_path.to_string(),
+                        BaselineEntry {
+                            size: data.len() as u64,
+                            mtime_ns,
+                            hash,
+                        },
+                    );
+                }
+                return ApplyOutcome::Applied;
+            }
 
-                if !base_matches_local {
-                    // Both sides diverged! Newer mtime wins.
-                    let local_mtime = fs::metadata(&target)
-                        .map(|m| metadata_mtime_ns(&m))
-                        .unwrap_or(0);
-                    if local_mtime > mtime_ns {
-                        // Local is newer: save incoming as conflict copy & push local back!
-                        if let Ok(Some(backup_rel)) =
-                            write_incoming_conflict_copy(&root, rel_path, data, mtime_ns)
-                        {
-                            keep_local_backup = Some(backup_rel);
+            let base_matches_local = self
+                .profiles
+                .get(profile_id)
+                .and_then(|p| p.baseline.get(rel_path))
+                .map(|b| b.hash == local_hash)
+                .unwrap_or(false)
+                || base_hash == Some(local_hash);
+
+            if !base_matches_local {
+                // Both sides diverged. A failed backup must abort the overwrite; NEVER continue
+                // without one, otherwise the losing version is gone for good.
+                let local_mtime = fs::metadata(&target)
+                    .map(|m| metadata_mtime_ns(&m))
+                    .unwrap_or(0);
+                if local_mtime > mtime_ns {
+                    // Local is newer: save incoming as conflict copy and push local back.
+                    let backup_rel =
+                        match write_incoming_conflict_copy(&root, rel_path, data, mtime_ns) {
+                            Ok(Some(backup_rel)) => backup_rel,
+                            Ok(None) => {
+                                return ApplyOutcome::Rejected(format!(
+                                    "保存远端冲突副本失败 ({}): 未生成备份",
+                                    rel_path
+                                ));
+                            }
+                            Err(e) => {
+                                return ApplyOutcome::Rejected(format!(
+                                    "保存远端冲突副本失败 ({}): {}",
+                                    rel_path, e
+                                ));
+                            }
+                        };
+                    self.record_conflict(profile_id, rel_path, &backup_rel);
+                    self.send_tracked(profile_id, rel_path, out_tx, false).await;
+                    return ApplyOutcome::Superseded;
+                } else {
+                    match save_conflict_copy(&root, rel_path) {
+                        Ok(Some(backup_rel)) => overwrite_backup = Some(backup_rel),
+                        Ok(None) => {
+                            return ApplyOutcome::Rejected(format!(
+                                "保存本地冲突副本失败 ({}): 未生成备份",
+                                rel_path
+                            ));
                         }
-                    } else if let Ok(Some(backup_rel)) = save_conflict_copy(&root, rel_path) {
-                        overwrite_backup = Some(backup_rel);
+                        Err(e) => {
+                            return ApplyOutcome::Rejected(format!(
+                                "保存本地冲突副本失败 ({}): {}",
+                                rel_path, e
+                            ));
+                        }
                     }
                 }
             }
-        }
-
-        if let Some(backup_rel) = keep_local_backup {
-            self.record_conflict(profile_id, rel_path, &backup_rel);
-            self.send_local_path(profile_id, rel_path, out_tx, false)
-                .await;
-            return false;
+        } else if target.exists() {
+            return ApplyOutcome::Rejected(format!("目标路径已存在且不是普通文件: {}", rel_path));
         }
 
         let action = if overwrite_backup.is_some() {
@@ -1042,7 +1358,7 @@ impl SharedState {
         let mut applied_name: Option<String> = None;
         {
             let Some(prof) = self.profiles.get_mut(profile_id) else {
-                return false;
+                return ApplyOutcome::Rejected("工程映射在写入期间被移除".into());
             };
             prof.suppressor.record_write(rel_path, hash);
             match atomic_write_bytes(&prof.root, rel_path, data, mtime_ns) {
@@ -1065,8 +1381,8 @@ impl SharedState {
             }
         }
         if let Some(err) = write_error {
-            self.log(LogLevel::Error, err);
-            return false;
+            self.log(LogLevel::Error, err.clone());
+            return ApplyOutcome::Rejected(err);
         }
         if let Some(pname) = applied_name {
             self.record_activity(
@@ -1081,7 +1397,7 @@ impl SharedState {
         if let Some(backup_rel) = overwrite_backup {
             self.record_conflict(profile_id, rel_path, &backup_rel);
         }
-        true
+        ApplyOutcome::Applied
     }
 
     fn apply_remote_delete(
@@ -1089,12 +1405,15 @@ impl SharedState {
         profile_id: &str,
         rel_path: &str,
         base_hash: Option<[u8; 32]>,
-    ) {
+    ) -> std::result::Result<bool, String> {
         let Some(prof) = self.profiles.get(profile_id) else {
-            return;
+            return Err("未找到同步工程映射".into());
         };
         if !prof.enabled || prof.paused {
-            return;
+            return Err("目标工程已暂停或禁用".into());
+        }
+        if prof.matcher.is_ignored(rel_path, false) || prof.matcher.is_ignored(rel_path, true) {
+            return Err(format!("路径被接收端忽略规则排除: {}", rel_path));
         }
         let pname = prof.name.clone();
         let direction = match self.role {
@@ -1103,22 +1422,13 @@ impl SharedState {
         };
         // Safety guard: never delete local work that diverged from what we last synced.
         // This also covers whole-directory deletions, unknown baselines, and local symlinks.
-        if let Err(reason) = local_delete_is_safe(prof, rel_path, base_hash) {
-            self.log(
-                LogLevel::Warn,
-                format!(
-                    "[{}] 保护本地修改，跳过远端删除 {}: {}",
-                    pname, rel_path, reason
-                ),
-            );
-            return;
-        }
+        local_delete_is_safe(prof, rel_path, base_hash)?;
 
         let mut deleted = false;
         let mut delete_error: Option<String> = None;
         {
             let Some(prof) = self.profiles.get_mut(profile_id) else {
-                return;
+                return Err("工程映射在删除期间被移除".into());
             };
             prof.suppressor.record_delete(rel_path);
             match safe_delete_path(&prof.root, rel_path) {
@@ -1136,18 +1446,42 @@ impl SharedState {
             }
         }
         if let Some(err) = delete_error {
-            self.log(LogLevel::Error, err);
+            return Err(err);
         } else if deleted {
             self.record_activity(profile_id, &pname, rel_path, direction, "远端删除", 0);
         }
+        Ok(deleted)
     }
 
     async fn start_host_reconcile(&mut self, profile_id: &str, out_tx: &mpsc::Sender<WireMessage>) {
+        if self.global_paused {
+            return;
+        }
+        let is_host = self.role == PeerRole::Host;
+        let mut refused: Option<(String, String)> = None;
         if let Some(prof) = self.profiles.get_mut(profile_id) {
             if !prof.enabled || prof.paused || !prof.root.exists() {
                 return;
             }
-            prof.reconciling = true;
+            if is_host {
+                match &prof.peer_mount {
+                    PeerMount::Mounted => {}
+                    PeerMount::Pending => return,
+                    PeerMount::Failed(reason) => {
+                        refused = Some((prof.name.clone(), reason.clone()));
+                    }
+                }
+            }
+            if refused.is_none() {
+                prof.reconciling = true;
+            }
+        }
+        if let Some((name, reason)) = refused {
+            self.log(
+                LogLevel::Warn,
+                format!("[{}] 对端挂载失败，跳过全量对账: {}", name, reason),
+            );
+            return;
         }
         self.sync_snapshot();
         if out_tx
@@ -1253,6 +1587,7 @@ impl SharedState {
                 host_map,
                 guest_map,
                 host_hashes,
+                generation: self.config_generation,
             },
         );
 
@@ -1278,6 +1613,21 @@ impl SharedState {
         let Some(rec) = self.pending_reconciles.remove(profile_id) else {
             return;
         };
+        let profile_active = self
+            .profiles
+            .get(profile_id)
+            .is_some_and(|p| p.enabled && !p.paused);
+        if rec.generation != self.config_generation || self.global_paused || !profile_active {
+            if let Some(prof) = self.profiles.get_mut(profile_id) {
+                prof.reconciling = false;
+            }
+            self.log(
+                LogLevel::Info,
+                "对账已取消：配置、映射或暂停状态在往返期间发生变化".to_string(),
+            );
+            self.sync_snapshot();
+            return;
+        }
         let guest_hashes: HashMap<String, [u8; 32]> = guest_hash_pairs
             .into_iter()
             .filter_map(|(p, h)| h.map(|v| (p, v)))
@@ -1298,6 +1648,7 @@ impl SharedState {
         let mut create_dir_host = Vec::new();
         let mut conflicts_to_log: Vec<(String, String)> = Vec::new();
         let mut type_conflicts: Vec<String> = Vec::new();
+        let mut reconcile_errors: Vec<String> = Vec::new();
 
         {
             let Some(prof) = self.profiles.get_mut(profile_id) else {
@@ -1374,11 +1725,20 @@ impl SharedState {
                                     if h.mtime_ns >= g.mtime_ns {
                                         push_list.push(path);
                                     } else {
-                                        if let Ok(Some(bk)) = save_conflict_copy(&prof.root, &path)
-                                        {
-                                            conflicts_to_log.push((path.clone(), bk));
+                                        match save_conflict_copy(&prof.root, &path) {
+                                            Ok(Some(bk)) => {
+                                                conflicts_to_log.push((path.clone(), bk));
+                                                pull_list.push(path);
+                                            }
+                                            Ok(None) => reconcile_errors.push(format!(
+                                                "保存本地冲突副本失败 ({}): 未生成备份，已跳过覆盖",
+                                                path
+                                            )),
+                                            Err(e) => reconcile_errors.push(format!(
+                                                "保存本地冲突副本失败 ({}): {}，已跳过覆盖",
+                                                path, e
+                                            )),
                                         }
-                                        pull_list.push(path);
                                     }
                                 }
                             }
@@ -1407,6 +1767,9 @@ impl SharedState {
         for (p, bk) in conflicts_to_log {
             self.record_conflict(profile_id, &p, &bk);
         }
+        for err in reconcile_errors {
+            self.log(LogLevel::Error, err);
+        }
         for p in type_conflicts {
             self.log(
                 LogLevel::Warn,
@@ -1425,26 +1788,24 @@ impl SharedState {
                 })
                 .await;
         }
+        let delete_on_guest_cnt = delete_on_guest.len();
         for (p, bh) in delete_on_guest {
-            if out_tx
+            // The baseline entry stays until the receiver acknowledges the delete, so a lost
+            // message or a refused delete is re-evaluated by the next reconciliation instead of
+            // being silently treated as done.
+            let _ = out_tx
                 .send(WireMessage::PathDelete {
                     profile_id: profile_id.to_string(),
                     rel_path: p.clone(),
                     base_hash: bh,
                 })
-                .await
-                .is_ok()
-            {
-                if let Some(prof) = self.profiles.get_mut(profile_id) {
-                    prof.baseline.remove(&p);
-                }
-            }
+                .await;
         }
 
         let push_cnt = push_list.len();
         let pull_cnt = pull_list.len();
         for p in push_list {
-            self.send_local_path(profile_id, &p, out_tx, false).await;
+            self.send_tracked(profile_id, &p, out_tx, false).await;
         }
         for p in pull_list {
             let _ = out_tx
@@ -1464,7 +1825,7 @@ impl SharedState {
                     prof.name,
                     push_cnt,
                     pull_cnt,
-                    delete_on_host.len()
+                    delete_on_host.len() + delete_on_guest_cnt
                 ),
             );
         }
@@ -1515,6 +1876,7 @@ impl SharedState {
                     }
                 }
                 self.session_ready = true;
+                self.data_ready = true;
                 {
                     let mut snap = self.snapshot.write().unwrap();
                     snap.connected = true;
@@ -1568,6 +1930,7 @@ impl SharedState {
                 }
                 self.session_nonce = nonce;
                 self.session_ready = true;
+                self.data_ready = false;
                 // `connected` is only flipped once the Host accepts the proof and sends
                 // ApplyProfiles; a rejected token therefore never shows as connected.
                 self.snapshot.write().unwrap().peer_name = Some(peer_machine_name.clone());
@@ -1584,47 +1947,169 @@ impl SharedState {
         }
     }
 
-    fn handle_file_ack(&mut self, profile_id: &str, rel_path: &str, hash: [u8; 32]) {
-        let Some(prof) = self.profiles.get_mut(profile_id) else {
-            return;
-        };
-        let Ok(abs) = safe_join(&prof.root, rel_path) else {
-            return;
-        };
-        let Ok(meta) = fs::metadata(&abs) else {
-            return;
-        };
-        if !meta.is_file() {
-            return;
-        }
-        let mtime_ns = metadata_mtime_ns(&meta);
-        // Fast path: the file is untouched since we sent it, so the recorded metadata confirms
-        // the ack without re-reading and re-hashing a potentially large file on the event loop.
-        if let Some(sent) = prof.sent_files.get(rel_path).copied() {
-            if sent.hash == hash && sent.size == meta.len() && sent.mtime_ns == mtime_ns {
-                prof.baseline.upsert(
-                    rel_path.to_string(),
-                    BaselineEntry {
-                        size: sent.size,
-                        mtime_ns,
-                        hash,
-                    },
-                );
-                prof.sent_files.remove(rel_path);
+    fn handle_file_ack(
+        &mut self,
+        profile_id: &str,
+        rel_path: &str,
+        hash: [u8; 32],
+        ok: bool,
+        error: Option<&str>,
+    ) {
+        let (pname, direction, sent) = {
+            let Some(prof) = self.profiles.get(profile_id) else {
+                return;
+            };
+            let Some(sent) = prof.sent_files.get(rel_path).copied() else {
+                // An ack for a transfer that is no longer tracked (or for an older send of the
+                // same path) must not move the baseline or counters.
+                return;
+            };
+            if sent.hash != hash {
                 return;
             }
-        }
-        if compute_blake3(&abs).ok() == Some(hash) {
-            prof.baseline.upsert(
-                rel_path.to_string(),
-                BaselineEntry {
-                    size: meta.len(),
-                    mtime_ns,
-                    hash,
+            (
+                prof.name.clone(),
+                match self.role {
+                    PeerRole::Host => SyncDirection::HostToGuest,
+                    PeerRole::Guest => SyncDirection::GuestToHost,
                 },
+                sent,
+            )
+        };
+
+        if !ok {
+            if let Some(prof) = self.profiles.get_mut(profile_id) {
+                if prof
+                    .sent_files
+                    .get(rel_path)
+                    .is_some_and(|pending| pending.hash == hash)
+                {
+                    prof.sent_files.remove(rel_path);
+                }
+            }
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "[{}] 对端拒绝接收 {}: {}",
+                    pname,
+                    rel_path,
+                    error.unwrap_or("未知错误")
+                ),
             );
-            prof.sent_files.remove(rel_path);
+            return;
         }
+
+        // Advance the baseline only when the local file still holds the acknowledged content.
+        if let Some(prof) = self.profiles.get_mut(profile_id) {
+            if let Ok(abs) = safe_join(&prof.root, rel_path) {
+                if let Ok(meta) = fs::metadata(&abs) {
+                    if meta.is_file() {
+                        let mtime_ns = metadata_mtime_ns(&meta);
+                        // Fast path: the file is untouched since we sent it.
+                        if sent.size == meta.len() && sent.mtime_ns == mtime_ns {
+                            prof.baseline.upsert(
+                                rel_path.to_string(),
+                                BaselineEntry {
+                                    size: sent.size,
+                                    mtime_ns,
+                                    hash,
+                                },
+                            );
+                        } else if compute_blake3(&abs).ok() == Some(hash) {
+                            prof.baseline.upsert(
+                                rel_path.to_string(),
+                                BaselineEntry {
+                                    size: meta.len(),
+                                    mtime_ns,
+                                    hash,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+            if prof
+                .sent_files
+                .get(rel_path)
+                .is_some_and(|pending| pending.hash == hash)
+            {
+                prof.sent_files.remove(rel_path);
+            }
+            prof.files_synced += 1;
+            prof.bytes_synced += sent.size;
+        }
+        self.record_activity(
+            profile_id,
+            &pname,
+            rel_path,
+            direction,
+            if sent.is_large {
+                "大文件同步"
+            } else {
+                "同步"
+            },
+            sent.size,
+        );
+    }
+
+    fn handle_path_ack(&mut self, profile_id: &str, rel_path: &str, ok: bool, error: Option<&str>) {
+        let (pname, direction) = {
+            let Some(prof) = self.profiles.get(profile_id) else {
+                return;
+            };
+            (
+                prof.name.clone(),
+                match self.role {
+                    PeerRole::Host => SyncDirection::HostToGuest,
+                    PeerRole::Guest => SyncDirection::GuestToHost,
+                },
+            )
+        };
+        if !ok {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "[{}] 对端拒绝删除 {}: {}",
+                    pname,
+                    rel_path,
+                    error.unwrap_or("未知错误")
+                ),
+            );
+            return;
+        }
+        let still_absent = self
+            .profiles
+            .get(profile_id)
+            .and_then(|prof| safe_join(&prof.root, rel_path).ok())
+            .is_some_and(|target| !target.exists());
+        if still_absent {
+            if let Some(prof) = self.profiles.get_mut(profile_id) {
+                prof.baseline.remove(rel_path);
+                prof.baseline.remove_prefix(rel_path);
+                prof.files_synced += 1;
+            }
+            self.record_activity(profile_id, &pname, rel_path, direction, "删除", 0);
+        }
+    }
+
+    async fn send_file_ack(
+        &self,
+        out_tx: &mpsc::Sender<WireMessage>,
+        profile_id: &str,
+        rel_path: &str,
+        hash: [u8; 32],
+        ok: bool,
+        error: Option<String>,
+    ) {
+        let _ = out_tx
+            .send(WireMessage::FileAck {
+                profile_id: profile_id.to_string(),
+                rel_path: rel_path.to_string(),
+                hash,
+                ok,
+                error,
+            })
+            .await;
     }
 
     async fn finish_incoming_transfer(
@@ -1633,71 +2118,254 @@ impl SharedState {
         out_tx: &mpsc::Sender<WireMessage>,
     ) {
         let Some(mut t) = self.incoming_transfers.remove(&transfer_id) else {
+            // The start was already rejected (and reported) or the session was reset.
             return;
         };
         let _ = t.file.flush();
         drop(t.file);
         let actual = *t.hasher.finalize().as_bytes();
+        if t.generation != self.config_generation {
+            let _ = fs::remove_file(&t.temp_path);
+            self.send_file_ack(
+                out_tx,
+                &t.profile_id,
+                &t.rel_path,
+                t.expected_hash,
+                false,
+                Some("配置已变更，传输已取消".into()),
+            )
+            .await;
+            return;
+        }
         if actual != t.expected_hash {
             let _ = fs::remove_file(&t.temp_path);
-            self.log(
-                LogLevel::Error,
-                format!("大文件校验不匹配，已丢弃: {}", t.rel_path),
-            );
+            let err = format!("大文件校验不匹配: {}", t.rel_path);
+            self.log(LogLevel::Error, err.clone());
+            self.send_file_ack(
+                out_tx,
+                &t.profile_id,
+                &t.rel_path,
+                t.expected_hash,
+                false,
+                Some(err),
+            )
+            .await;
             return;
         }
         if t.bytes_written != t.total_size {
             let _ = fs::remove_file(&t.temp_path);
-            self.log(
-                LogLevel::Error,
-                format!(
-                    "大文件长度不匹配，已丢弃: {} (期望 {}, 实际 {})",
-                    t.rel_path, t.total_size, t.bytes_written
-                ),
+            let err = format!(
+                "大文件长度不匹配: {} (期望 {}, 实际 {})",
+                t.rel_path, t.total_size, t.bytes_written
             );
+            self.log(LogLevel::Error, err.clone());
+            self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, false, Some(err))
+                .await;
             return;
         }
-        let (active, root) = match self.profiles.get(&t.profile_id) {
-            Some(p) => (p.enabled && !p.paused, p.root.clone()),
+        let (active, root, matcher, pname, direction) = match self.profiles.get(&t.profile_id) {
+            Some(p) => (
+                p.enabled && !p.paused,
+                p.root.clone(),
+                Arc::clone(&p.matcher),
+                p.name.clone(),
+                match self.role {
+                    PeerRole::Host => SyncDirection::GuestToHost,
+                    PeerRole::Guest => SyncDirection::HostToGuest,
+                },
+            ),
             None => {
                 let _ = fs::remove_file(&t.temp_path);
+                self.send_file_ack(
+                    out_tx,
+                    &t.profile_id,
+                    &t.rel_path,
+                    actual,
+                    false,
+                    Some("未找到同步工程映射".into()),
+                )
+                .await;
                 return;
             }
         };
         if !active {
             let _ = fs::remove_file(&t.temp_path);
+            self.send_file_ack(
+                out_tx,
+                &t.profile_id,
+                &t.rel_path,
+                actual,
+                false,
+                Some("目标工程已暂停或禁用".into()),
+            )
+            .await;
             return;
         }
-        let Ok(target) = safe_join(&root, &t.rel_path) else {
+        if matcher.is_ignored(&t.rel_path, false) {
             let _ = fs::remove_file(&t.temp_path);
+            self.send_file_ack(
+                out_tx,
+                &t.profile_id,
+                &t.rel_path,
+                actual,
+                false,
+                Some("路径被接收端忽略规则排除".into()),
+            )
+            .await;
             return;
+        }
+        let target = match safe_join(&root, &t.rel_path) {
+            Ok(target) => target,
+            Err(e) => {
+                let _ = fs::remove_file(&t.temp_path);
+                self.send_file_ack(
+                    out_tx,
+                    &t.profile_id,
+                    &t.rel_path,
+                    actual,
+                    false,
+                    Some(format!("非法相对路径: {}", e)),
+                )
+                .await;
+                return;
+            }
         };
+        if target.exists() && !target.is_file() {
+            let _ = fs::remove_file(&t.temp_path);
+            self.send_file_ack(
+                out_tx,
+                &t.profile_id,
+                &t.rel_path,
+                actual,
+                false,
+                Some(format!("目标路径已存在且不是普通文件: {}", t.rel_path)),
+            )
+            .await;
+            return;
+        }
 
-        // Backup conflict if target diverged locally
         let mut conflict_backup: Option<String> = None;
         if target.is_file() {
-            if let Ok(local_hash) = compute_blake3(&target) {
-                let base_ok = self
-                    .profiles
-                    .get(&t.profile_id)
-                    .and_then(|p| p.baseline.get(&t.rel_path))
-                    .map(|b| b.hash == local_hash)
-                    .unwrap_or(false)
-                    || t.base_hash == Some(local_hash);
-                if !base_ok && local_hash != actual {
-                    if let Ok(Some(bk)) = save_conflict_copy(&root, &t.rel_path) {
-                        conflict_backup = Some(bk);
+            let local_hash = match compute_blake3(&target) {
+                Ok(hash) => hash,
+                Err(e) => {
+                    let _ = fs::remove_file(&t.temp_path);
+                    self.send_file_ack(
+                        out_tx,
+                        &t.profile_id,
+                        &t.rel_path,
+                        actual,
+                        false,
+                        Some(format!("读取本地文件计算哈希失败: {}", e)),
+                    )
+                    .await;
+                    return;
+                }
+            };
+            if local_hash == actual {
+                if let Some(prof) = self.profiles.get_mut(&t.profile_id) {
+                    prof.baseline.upsert(
+                        t.rel_path.clone(),
+                        BaselineEntry {
+                            size: t.bytes_written,
+                            mtime_ns: t.mtime_ns,
+                            hash: actual,
+                        },
+                    );
+                }
+                let _ = fs::remove_file(&t.temp_path);
+                self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, true, None)
+                    .await;
+                self.sync_snapshot();
+                return;
+            }
+
+            let base_ok = self
+                .profiles
+                .get(&t.profile_id)
+                .and_then(|p| p.baseline.get(&t.rel_path))
+                .map(|b| b.hash == local_hash)
+                .unwrap_or(false)
+                || t.base_hash == Some(local_hash);
+            if !base_ok {
+                // Same newest-mtime-wins policy as the small-file path. Any failed backup
+                // aborts the overwrite instead of losing the local version.
+                let local_mtime = fs::metadata(&target)
+                    .map(|m| metadata_mtime_ns(&m))
+                    .unwrap_or(0);
+                if local_mtime > t.mtime_ns {
+                    match save_temp_conflict_copy(&root, &t.rel_path, &t.temp_path, t.mtime_ns) {
+                        Ok(backup_rel) => {
+                            let _ = fs::remove_file(&t.temp_path);
+                            self.record_conflict(&t.profile_id, &t.rel_path, &backup_rel);
+                            self.send_tracked(&t.profile_id, &t.rel_path, out_tx, false)
+                                .await;
+                            self.send_file_ack(
+                                out_tx,
+                                &t.profile_id,
+                                &t.rel_path,
+                                actual,
+                                true,
+                                None,
+                            )
+                            .await;
+                            self.sync_snapshot();
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&t.temp_path);
+                            self.send_file_ack(
+                                out_tx,
+                                &t.profile_id,
+                                &t.rel_path,
+                                actual,
+                                false,
+                                Some(format!("保存远端冲突副本失败: {}", e)),
+                            )
+                            .await;
+                            return;
+                        }
+                    }
+                } else {
+                    match save_conflict_copy(&root, &t.rel_path) {
+                        Ok(Some(backup_rel)) => conflict_backup = Some(backup_rel),
+                        Ok(None) => {
+                            let _ = fs::remove_file(&t.temp_path);
+                            self.send_file_ack(
+                                out_tx,
+                                &t.profile_id,
+                                &t.rel_path,
+                                actual,
+                                false,
+                                Some("保存本地冲突副本失败: 未生成备份".into()),
+                            )
+                            .await;
+                            return;
+                        }
+                        Err(e) => {
+                            let _ = fs::remove_file(&t.temp_path);
+                            self.send_file_ack(
+                                out_tx,
+                                &t.profile_id,
+                                &t.rel_path,
+                                actual,
+                                false,
+                                Some(format!("保存本地冲突副本失败: {}", e)),
+                            )
+                            .await;
+                            return;
+                        }
                     }
                 }
             }
         }
 
-        let direction = match self.role {
-            PeerRole::Host => SyncDirection::GuestToHost,
-            PeerRole::Guest => SyncDirection::HostToGuest,
+        let action = if conflict_backup.is_some() {
+            "冲突覆盖"
+        } else {
+            "大文件接收"
         };
         let mut write_error: Option<String> = None;
-        let mut pname: Option<String> = None;
         {
             let Some(prof) = self.profiles.get_mut(&t.profile_id) else {
                 let _ = fs::remove_file(&t.temp_path);
@@ -1716,7 +2384,6 @@ impl SharedState {
                     );
                     prof.files_synced += 1;
                     prof.bytes_synced += t.bytes_written;
-                    pname = Some(prof.name.clone());
                 }
                 Err(e) => {
                     write_error = Some(format!("落盘大文件 {} 失败: {}", t.rel_path, e));
@@ -1724,28 +2391,23 @@ impl SharedState {
             }
         }
         if let Some(err) = write_error {
-            self.log(LogLevel::Error, err);
+            self.log(LogLevel::Error, err.clone());
+            self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, false, Some(err))
+                .await;
             return;
         }
-        if let Some(pname) = pname {
-            self.record_activity(
-                &t.profile_id,
-                &pname,
-                &t.rel_path,
-                direction,
-                "大文件接收",
-                t.bytes_written,
-            );
-        }
+        self.record_activity(
+            &t.profile_id,
+            &pname,
+            &t.rel_path,
+            direction,
+            action,
+            t.bytes_written,
+        );
         if let Some(bk) = conflict_backup {
             self.record_conflict(&t.profile_id, &t.rel_path, &bk);
         }
-        let _ = out_tx
-            .send(WireMessage::FileAck {
-                profile_id: t.profile_id.clone(),
-                rel_path: t.rel_path.clone(),
-                hash: actual,
-            })
+        self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, true, None)
             .await;
         self.sync_snapshot();
     }
@@ -1801,6 +2463,7 @@ impl SharedState {
                 if self.role == PeerRole::Guest {
                     let first_accept = !self.snapshot.read().unwrap().connected;
                     self.snapshot.write().unwrap().connected = true;
+                    self.data_ready = true;
                     if first_accept {
                         self.log(LogLevel::Info, "握手成功：宿主机已接受连接并下发工程配置");
                     }
@@ -1814,10 +2477,28 @@ impl SharedState {
                 error,
             } => {
                 if self.role == PeerRole::Host {
+                    if let Some(prof) = self.profiles.get_mut(&profile_id) {
+                        prof.peer_mount = if ok {
+                            PeerMount::Mounted
+                        } else {
+                            PeerMount::Failed(
+                                error
+                                    .clone()
+                                    .unwrap_or_else(|| "VM 端挂载失败（未提供原因）".into()),
+                            )
+                        };
+                    }
                     if ok {
                         self.start_host_reconcile(&profile_id, out_tx).await;
-                    } else if let Some(err) = error {
-                        self.log(LogLevel::Error, format!("VM 端挂载失败: {}", err));
+                    } else if let Some(prof) = self.profiles.get(&profile_id) {
+                        let reason = match &prof.peer_mount {
+                            PeerMount::Failed(reason) => reason.clone(),
+                            _ => "未知原因".into(),
+                        };
+                        self.log(
+                            LogLevel::Error,
+                            format!("VM 端挂载工程 [{}] 失败: {}", prof.name, reason),
+                        );
                     }
                 }
                 SessionFlow::Continue
@@ -1871,7 +2552,7 @@ impl SharedState {
                 profile_id,
                 rel_path,
             } => {
-                self.send_local_path(&profile_id, &rel_path, out_tx, false)
+                self.send_tracked(&profile_id, &rel_path, out_tx, false)
                     .await;
                 self.sync_snapshot();
                 SessionFlow::Continue
@@ -1884,7 +2565,7 @@ impl SharedState {
                 base_hash,
                 data,
             } => {
-                let applied = self
+                let outcome = self
                     .apply_remote_file_bytes(
                         &profile_id,
                         &rel_path,
@@ -1895,14 +2576,22 @@ impl SharedState {
                         out_tx,
                     )
                     .await;
-                if applied {
-                    let _ = out_tx
-                        .send(WireMessage::FileAck {
-                            profile_id,
-                            rel_path,
-                            hash,
-                        })
-                        .await;
+                match outcome {
+                    ApplyOutcome::Applied | ApplyOutcome::Superseded => {
+                        self.send_file_ack(out_tx, &profile_id, &rel_path, hash, true, None)
+                            .await;
+                    }
+                    ApplyOutcome::Rejected(err) => {
+                        if let Some(prof) = self.profiles.get(&profile_id) {
+                            let pname = prof.name.clone();
+                            self.log(
+                                LogLevel::Warn,
+                                format!("[{}] 拒绝接收 {}: {}", pname, rel_path, err),
+                            );
+                        }
+                        self.send_file_ack(out_tx, &profile_id, &rel_path, hash, false, Some(err))
+                            .await;
+                    }
                 }
                 self.sync_snapshot();
                 SessionFlow::Continue
@@ -1916,61 +2605,170 @@ impl SharedState {
                 hash,
                 base_hash,
             } => {
-                let Some(prof) = self.profiles.get(&profile_id) else {
-                    return SessionFlow::Continue;
+                let (root, matcher, active) = match self.profiles.get(&profile_id) {
+                    Some(prof) => (
+                        prof.root.clone(),
+                        Arc::clone(&prof.matcher),
+                        prof.enabled && !prof.paused,
+                    ),
+                    None => {
+                        self.send_file_ack(
+                            out_tx,
+                            &profile_id,
+                            &rel_path,
+                            hash,
+                            false,
+                            Some("未找到同步工程映射".into()),
+                        )
+                        .await;
+                        return SessionFlow::Continue;
+                    }
                 };
-                if !prof.enabled || prof.paused {
+                if !active {
+                    self.send_file_ack(
+                        out_tx,
+                        &profile_id,
+                        &rel_path,
+                        hash,
+                        false,
+                        Some("目标工程已暂停或禁用".into()),
+                    )
+                    .await;
                     return SessionFlow::Continue;
                 }
-                let Ok(target) = safe_join(&prof.root, &rel_path) else {
+                if matcher.is_ignored(&rel_path, false) {
+                    self.send_file_ack(
+                        out_tx,
+                        &profile_id,
+                        &rel_path,
+                        hash,
+                        false,
+                        Some("路径被接收端忽略规则排除".into()),
+                    )
+                    .await;
                     return SessionFlow::Continue;
+                }
+                let target = match safe_join(&root, &rel_path) {
+                    Ok(target) => target,
+                    Err(e) => {
+                        self.send_file_ack(
+                            out_tx,
+                            &profile_id,
+                            &rel_path,
+                            hash,
+                            false,
+                            Some(format!("非法相对路径: {}", e)),
+                        )
+                        .await;
+                        return SessionFlow::Continue;
+                    }
                 };
+                if target.exists() && !target.is_file() {
+                    self.send_file_ack(
+                        out_tx,
+                        &profile_id,
+                        &rel_path,
+                        hash,
+                        false,
+                        Some(format!("目标路径已存在且不是普通文件: {}", rel_path)),
+                    )
+                    .await;
+                    return SessionFlow::Continue;
+                }
                 if let Some(parent) = target.parent() {
-                    let _ = fs::create_dir_all(parent);
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        self.send_file_ack(
+                            out_tx,
+                            &profile_id,
+                            &rel_path,
+                            hash,
+                            false,
+                            Some(format!("创建目录失败: {}", e)),
+                        )
+                        .await;
+                        return SessionFlow::Continue;
+                    }
                 }
                 if let Some(old) = self.incoming_transfers.remove(&transfer_id) {
                     drop(old.file);
                     let _ = fs::remove_file(&old.temp_path);
                 }
                 let temp_path = make_temp_path(&target);
-                if let Ok(file) = File::create(&temp_path) {
-                    self.incoming_transfers.insert(
-                        transfer_id,
-                        IncomingTransfer {
-                            profile_id,
-                            rel_path,
-                            temp_path,
-                            file,
-                            hasher: blake3::Hasher::new(),
-                            expected_hash: hash,
-                            total_size,
-                            mtime_ns,
-                            base_hash,
-                            bytes_written: 0,
-                        },
-                    );
-                }
+                let file = match File::create(&temp_path) {
+                    Ok(file) => file,
+                    Err(e) => {
+                        self.send_file_ack(
+                            out_tx,
+                            &profile_id,
+                            &rel_path,
+                            hash,
+                            false,
+                            Some(format!("创建临时文件失败: {}", e)),
+                        )
+                        .await;
+                        return SessionFlow::Continue;
+                    }
+                };
+                self.incoming_transfers.insert(
+                    transfer_id,
+                    IncomingTransfer {
+                        profile_id,
+                        rel_path,
+                        temp_path,
+                        file,
+                        hasher: blake3::Hasher::new(),
+                        expected_hash: hash,
+                        total_size,
+                        mtime_ns,
+                        base_hash,
+                        bytes_written: 0,
+                        generation: self.config_generation,
+                    },
+                );
                 SessionFlow::Continue
             }
             WireMessage::FilePutChunk {
                 transfer_id, data, ..
             } => {
-                let mut abort = false;
+                let mut failure: Option<(String, String, [u8; 32], String)> = None;
                 if let Some(t) = self.incoming_transfers.get_mut(&transfer_id) {
-                    if t.bytes_written.saturating_add(data.len() as u64) > t.total_size {
-                        abort = true;
-                    } else if t.file.write_all(&data).is_ok() {
+                    if t.generation != self.config_generation {
+                        failure = Some((
+                            t.profile_id.clone(),
+                            t.rel_path.clone(),
+                            t.expected_hash,
+                            "配置已变更，传输已取消".into(),
+                        ));
+                    } else if t.bytes_written.saturating_add(data.len() as u64) > t.total_size {
+                        failure = Some((
+                            t.profile_id.clone(),
+                            t.rel_path.clone(),
+                            t.expected_hash,
+                            "分块超出声明的大文件大小".into(),
+                        ));
+                    } else if let Err(e) = t.file.write_all(&data) {
+                        failure = Some((
+                            t.profile_id.clone(),
+                            t.rel_path.clone(),
+                            t.expected_hash,
+                            format!("写入临时文件失败: {}", e),
+                        ));
+                    } else {
                         t.hasher.update(&data);
                         t.bytes_written += data.len() as u64;
-                    } else {
-                        abort = true;
                     }
                 }
-                if abort {
+                if let Some((profile_id, rel_path, hash, err)) = failure {
                     if let Some(t) = self.incoming_transfers.remove(&transfer_id) {
                         drop(t.file);
                         let _ = fs::remove_file(&t.temp_path);
                     }
+                    self.log(
+                        LogLevel::Warn,
+                        format!("大文件接收失败 ({}): {}", rel_path, err),
+                    );
+                    self.send_file_ack(out_tx, &profile_id, &rel_path, hash, false, Some(err))
+                        .await;
                 }
                 SessionFlow::Continue
             }
@@ -1989,8 +2787,11 @@ impl SharedState {
                 profile_id,
                 rel_path,
                 hash,
+                ok,
+                error,
             } => {
-                self.handle_file_ack(&profile_id, &rel_path, hash);
+                self.handle_file_ack(&profile_id, &rel_path, hash, ok, error.as_deref());
+                self.sync_snapshot();
                 SessionFlow::Continue
             }
             WireMessage::DirCreate {
@@ -1998,7 +2799,7 @@ impl SharedState {
                 rel_path,
             } => {
                 if let Some(prof) = self.profiles.get(&profile_id) {
-                    if prof.enabled && !prof.paused {
+                    if prof.enabled && !prof.paused && !prof.matcher.is_ignored(&rel_path, true) {
                         if let Ok(abs) = safe_join(&prof.root, &rel_path) {
                             let _ = fs::create_dir_all(abs);
                         }
@@ -2011,7 +2812,49 @@ impl SharedState {
                 rel_path,
                 base_hash,
             } => {
-                self.apply_remote_delete(&profile_id, &rel_path, base_hash);
+                let result = self.apply_remote_delete(&profile_id, &rel_path, base_hash);
+                match result {
+                    Ok(_) => {
+                        let _ = out_tx
+                            .send(WireMessage::PathAck {
+                                profile_id,
+                                rel_path,
+                                ok: true,
+                                error: None,
+                            })
+                            .await;
+                    }
+                    Err(err) => {
+                        if let Some(prof) = self.profiles.get(&profile_id) {
+                            let pname = prof.name.clone();
+                            self.log(
+                                LogLevel::Warn,
+                                format!(
+                                    "[{}] 保护本地修改或删除失败，拒绝远端删除 {}: {}",
+                                    pname, rel_path, err
+                                ),
+                            );
+                        }
+                        let _ = out_tx
+                            .send(WireMessage::PathAck {
+                                profile_id,
+                                rel_path,
+                                ok: false,
+                                error: Some(err),
+                            })
+                            .await;
+                    }
+                }
+                self.sync_snapshot();
+                SessionFlow::Continue
+            }
+            WireMessage::PathAck {
+                profile_id,
+                rel_path,
+                ok,
+                error,
+            } => {
+                self.handle_path_ack(&profile_id, &rel_path, ok, error.as_deref());
                 self.sync_snapshot();
                 SessionFlow::Continue
             }
@@ -2024,11 +2867,27 @@ impl SharedState {
                 self.incoming_barriers.push((barrier_id, profile_id));
                 SessionFlow::Continue
             }
-            WireMessage::SyncBarrierAck { barrier_id } => {
+            WireMessage::SyncBarrierAck {
+                barrier_id,
+                ok,
+                error,
+            } => {
                 if let Some(barrier) = self.pending_barriers.remove(&barrier_id) {
-                    let _ = barrier
-                        .reply
-                        .send(Ok(barrier.started.elapsed().as_millis() as u64));
+                    let result = if ok {
+                        Ok(barrier.started.elapsed().as_millis() as u64)
+                    } else {
+                        Err(anyhow!(
+                            "{}",
+                            error.unwrap_or_else(|| "对端拒绝同步屏障".into())
+                        ))
+                    };
+                    let _ = barrier.reply.send(result);
+                }
+                SessionFlow::Continue
+            }
+            WireMessage::ReconcileRequest { profile_id } => {
+                if self.role == PeerRole::Host {
+                    self.start_host_reconcile(&profile_id, out_tx).await;
                 }
                 SessionFlow::Continue
             }
@@ -2047,7 +2906,17 @@ impl SharedState {
             if !p.enabled || p.paused {
                 continue;
             }
-            if p.reconciling || p.pending_events() > 0 {
+            if self.role == PeerRole::Host {
+                match &p.peer_mount {
+                    PeerMount::Pending => return WaitState::Busy,
+                    PeerMount::Failed(_) => return WaitState::PeerFailed,
+                    PeerMount::Mounted => {}
+                }
+            }
+            if p.reconciling
+                || p.pending_events() > 0
+                || self.retries.keys().any(|(pid, _)| pid == &p.id)
+            {
                 return WaitState::Busy;
             }
         }
@@ -2060,9 +2929,57 @@ impl SharedState {
         WaitState::Idle
     }
 
-    fn local_idle(&self, profile_filter: &Option<String>, batches_empty: bool) -> bool {
-        self.wait_state(profile_filter, batches_empty) != WaitState::Busy
+    fn wait_failure_reason(&self, profile_filter: &Option<String>) -> Option<String> {
+        for p in self.profiles.values() {
+            if let Some(filter) = profile_filter {
+                if &p.id != filter && &p.name != filter {
+                    continue;
+                }
+            }
+            if !p.enabled || p.paused {
+                continue;
+            }
+            if self.role == PeerRole::Host {
+                if let PeerMount::Failed(reason) = &p.peer_mount {
+                    return Some(format!("对端工程 [{}] 挂载失败: {}", p.name, reason));
+                }
+            }
+        }
+        None
     }
+
+    /// `None` means the local side is still busy; `Some(Ok(()))` means it is idle and can
+    /// acknowledge a peer barrier; `Some(Err(_))` is a definitive failure to report to the peer.
+    fn barrier_result(
+        &self,
+        profile_filter: &Option<String>,
+        batches_empty: bool,
+    ) -> Option<std::result::Result<(), String>> {
+        match self.wait_state(profile_filter, batches_empty) {
+            WaitState::Idle => Some(Ok(())),
+            WaitState::Busy => None,
+            WaitState::NotFound => Some(Err(format!(
+                "未找到同步工程: {}",
+                profile_filter.clone().unwrap_or_default()
+            ))),
+            WaitState::PeerFailed => Some(Err(self
+                .wait_failure_reason(profile_filter)
+                .unwrap_or_else(|| "对端工程挂载失败".into()))),
+        }
+    }
+}
+
+/// Identity of the configured profile topology. A change to any profile's path (or the set of
+/// profiles) requires resetting both sides' baselines; the Host drops the wire session so no
+/// message queued under the old mapping can be applied after the new mapping takes effect.
+fn topology_signature(cfg: &AppConfig) -> Vec<(String, String, String)> {
+    let mut entries: Vec<(String, String, String)> = cfg
+        .profiles
+        .iter()
+        .map(|p| (p.id.clone(), p.host_path.clone(), p.guest_path.clone()))
+        .collect();
+    entries.sort();
+    entries
 }
 
 fn write_incoming_conflict_copy(
@@ -2413,6 +3330,7 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                         continue;
                     }
                     state.session_ready = false;
+                    state.data_ready = false;
                     state.session_nonce = nonce;
                     session_started_at = Instant::now();
                     active_out_tx = Some(out_tx);
@@ -2468,10 +3386,25 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                 }
 
                 Some(batch) = batch_rx.recv() => {
-                    if state.session_ready {
+                    if state.data_ready {
                         if let Some(out_tx) = active_out_tx.clone() {
-                            for rel in batch.rel_paths {
-                                state.send_local_path(&batch.profile_id, &rel, &out_tx, true).await;
+                            if batch.rescan {
+                                let pname = state
+                                    .profiles
+                                    .get(&batch.profile_id)
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_else(|| batch.profile_id.clone());
+                                state.log(
+                                    LogLevel::Warn,
+                                    format!("[{}] 文件监听溢出或出错，触发全量对账", pname),
+                                );
+                                state.start_host_reconcile(&batch.profile_id, &out_tx).await;
+                            } else {
+                                for rel in batch.rel_paths {
+                                    state
+                                        .send_tracked(&batch.profile_id, &rel, &out_tx, true)
+                                        .await;
+                                }
                             }
                             state.sync_snapshot();
                         }
@@ -2481,9 +3414,17 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
                         ControlCommand::ReloadConfig(new_cfg) => {
+                            let topology_changed =
+                                topology_signature(&state.config) != topology_signature(&new_cfg);
                             state.load_host_profiles(new_cfg, &batch_tx);
-                            if let Some(out_tx) = active_out_tx.as_ref() {
-                                if state.session_ready {
+                            if topology_changed && active_out_tx.is_some() {
+                                state.log(
+                                    LogLevel::Warn,
+                                    "工程路径映射已变化：断开当前会话，让双端重置基线后重新对账",
+                                );
+                                session_dead = true;
+                            } else if let Some(out_tx) = active_out_tx.as_ref() {
+                                if state.data_ready {
                                     state.push_profiles_to_guest(out_tx).await;
                                 }
                             }
@@ -2491,8 +3432,13 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                         }
                         ControlCommand::SetGlobalPaused(paused) => {
                             state.global_paused = paused;
+                            if paused {
+                                state.cancel_reconciles(None);
+                                state.abort_incoming_transfers(None);
+                                state.clear_retries(None);
+                            }
                             if let Some(out_tx) = active_out_tx.as_ref() {
-                                if state.session_ready {
+                                if state.data_ready {
                                     state.push_profiles_to_guest(out_tx).await;
                                 }
                             }
@@ -2503,16 +3449,23 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                             state.sync_snapshot();
                         }
                         ControlCommand::SetProfilePaused { profile_id, paused } => {
-                            if let Some(p) = state.profiles.get_mut(&profile_id) {
-                                p.paused = paused;
-                                if paused {
-                                    p.stop_watcher();
-                                } else {
-                                    p.ensure_watcher(&batch_tx);
+                            {
+                                if let Some(p) = state.profiles.get_mut(&profile_id) {
+                                    p.paused = paused;
+                                    if paused {
+                                        p.stop_watcher();
+                                    } else {
+                                        p.ensure_watcher(&batch_tx);
+                                    }
                                 }
                             }
+                            if paused {
+                                state.cancel_reconciles(Some(&profile_id));
+                                state.abort_incoming_transfers(Some(&profile_id));
+                                state.clear_retries(Some(&profile_id));
+                            }
                             if let Some(out_tx) = active_out_tx.as_ref() {
-                                if state.session_ready {
+                                if state.data_ready {
                                     state.push_profiles_to_guest(out_tx).await;
                                 }
                             }
@@ -2520,7 +3473,7 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                         }
                         ControlCommand::TriggerReconcile { profile_id } => {
                             if let Some(out_tx) = active_out_tx.clone() {
-                                if state.session_ready {
+                                if state.data_ready {
                                     state.start_host_reconcile(&profile_id, &out_tx).await;
                                 }
                             } else {
@@ -2542,7 +3495,7 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                             state.sync_snapshot();
                         }
                         ControlCommand::WaitSynced { profile, timeout, reply } => {
-                            if active_out_tx.is_none() || !state.session_ready {
+                            if active_out_tx.is_none() || !state.data_ready {
                                 let _ = reply.send(Err(anyhow!("VM 尚未连接")));
                             } else {
                                 deferred_waits.push((profile, Instant::now(), timeout, reply));
@@ -2612,26 +3565,49 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                             }
                         }
 
-                        if state.session_ready && !session_dead {
+                        if state.data_ready && !session_dead {
+                            state.run_due_retries(out_tx).await;
+                        }
+
+                        if state.data_ready && !session_dead {
                             // Acknowledge remote barriers only after our own local work drained.
                             let batches_empty = batch_rx.is_empty();
                             let barriers = std::mem::take(&mut state.incoming_barriers);
                             let mut still_waiting = Vec::new();
                             for (barrier_id, prof_filter) in barriers {
-                                if state.local_idle(&prof_filter, batches_empty) {
-                                    for p in state.profiles.values() {
-                                        p.save_baseline();
+                                match state.barrier_result(&prof_filter, batches_empty) {
+                                    Some(Ok(())) => {
+                                        for p in state.profiles.values() {
+                                            p.save_baseline();
+                                        }
+                                        if out_tx
+                                            .send(WireMessage::SyncBarrierAck {
+                                                barrier_id,
+                                                ok: true,
+                                                error: None,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            session_dead = true;
+                                            break;
+                                        }
                                     }
-                                    if out_tx
-                                        .send(WireMessage::SyncBarrierAck { barrier_id })
-                                        .await
-                                        .is_err()
-                                    {
-                                        session_dead = true;
-                                        break;
+                                    Some(Err(err)) => {
+                                        if out_tx
+                                            .send(WireMessage::SyncBarrierAck {
+                                                barrier_id,
+                                                ok: false,
+                                                error: Some(err),
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            session_dead = true;
+                                            break;
+                                        }
                                     }
-                                } else {
-                                    still_waiting.push((barrier_id, prof_filter));
+                                    None => still_waiting.push((barrier_id, prof_filter)),
                                 }
                             }
                             if !session_dead {
@@ -2640,7 +3616,7 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                         }
 
                         // Process deferred `wait` requests once local queues are idle.
-                        if state.session_ready && !session_dead {
+                        if state.data_ready && !session_dead {
                             let batches_empty = batch_rx.is_empty();
                             let mut pending = std::mem::take(&mut deferred_waits);
                             let mut remaining = Vec::new();
@@ -2654,6 +3630,14 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
                                         let _ = reply.send(Err(anyhow!(
                                             "未找到同步工程: {}",
                                             prof_filter.clone().unwrap_or_default()
+                                        )));
+                                    }
+                                    WaitState::PeerFailed => {
+                                        let _ = reply.send(Err(anyhow!(
+                                            "{}",
+                                            state
+                                                .wait_failure_reason(&prof_filter)
+                                                .unwrap_or_else(|| "对端工程挂载失败".into())
                                         )));
                                     }
                                     WaitState::Idle if started.elapsed() >= Duration::from_millis(120) => {
@@ -2906,6 +3890,7 @@ pub fn start_guest_engine(
             });
 
             state.session_ready = false;
+            state.data_ready = false;
             state.session_nonce = 0;
             let mut deferred_waits: Vec<DeferredWait> = Vec::new();
             let mut should_exit = false;
@@ -2928,7 +3913,7 @@ pub fn start_guest_engine(
                                     == SessionFlow::Close
                                 {
                                     session_dead = true;
-                                } else if is_apply && state.session_ready {
+                                } else if is_apply && state.data_ready {
                                     handshake_confirmed = true;
                                 }
                             }
@@ -2939,9 +3924,28 @@ pub fn start_guest_engine(
                         }
                     }
                     Some(batch) = batch_rx.recv() => {
-                        if state.session_ready {
-                            for rel in batch.rel_paths {
-                                state.send_local_path(&batch.profile_id, &rel, &out_tx, true).await;
+                        if state.data_ready {
+                            if batch.rescan {
+                                let pname = state
+                                    .profiles
+                                    .get(&batch.profile_id)
+                                    .map(|p| p.name.clone())
+                                    .unwrap_or_else(|| batch.profile_id.clone());
+                                state.log(
+                                    LogLevel::Warn,
+                                    format!("[{}] 文件监听溢出或出错，请求宿主机重新对账", pname),
+                                );
+                                let _ = out_tx
+                                    .send(WireMessage::ReconcileRequest {
+                                        profile_id: batch.profile_id.clone(),
+                                    })
+                                    .await;
+                            } else {
+                                for rel in batch.rel_paths {
+                                    state
+                                        .send_tracked(&batch.profile_id, &rel, &out_tx, true)
+                                        .await;
+                                }
                             }
                             state.sync_snapshot();
                         }
@@ -2949,7 +3953,7 @@ pub fn start_guest_engine(
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             ControlCommand::WaitSynced { profile, timeout, reply } => {
-                                if !state.session_ready {
+                                if !state.data_ready {
                                     let _ = reply.send(Err(anyhow!("尚未完成与宿主机的握手")));
                                 } else {
                                     deferred_waits.push((profile, Instant::now(), timeout, reply));
@@ -2963,7 +3967,7 @@ pub fn start_guest_engine(
                         }
                     }
                     _ = tick.tick() => {
-                        if !state.session_ready
+                        if !state.data_ready
                             && session_started_at.elapsed() >= HANDSHAKE_TIMEOUT
                         {
                             state.log(LogLevel::Warn, "与宿主机的握手超时，准备重连...");
@@ -3005,25 +4009,48 @@ pub fn start_guest_engine(
                             }
                         }
 
-                        if state.session_ready && !session_dead {
+                        if state.data_ready && !session_dead {
+                            state.run_due_retries(&out_tx).await;
+                        }
+
+                        if state.data_ready && !session_dead {
                             let batches_empty = batch_rx.is_empty();
                             let barriers = std::mem::take(&mut state.incoming_barriers);
                             let mut still_waiting = Vec::new();
                             for (barrier_id, prof_filter) in barriers {
-                                if state.local_idle(&prof_filter, batches_empty) {
-                                    for p in state.profiles.values() {
-                                        p.save_baseline();
+                                match state.barrier_result(&prof_filter, batches_empty) {
+                                    Some(Ok(())) => {
+                                        for p in state.profiles.values() {
+                                            p.save_baseline();
+                                        }
+                                        if out_tx
+                                            .send(WireMessage::SyncBarrierAck {
+                                                barrier_id,
+                                                ok: true,
+                                                error: None,
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            session_dead = true;
+                                            break;
+                                        }
                                     }
-                                    if out_tx
-                                        .send(WireMessage::SyncBarrierAck { barrier_id })
-                                        .await
-                                        .is_err()
-                                    {
-                                        session_dead = true;
-                                        break;
+                                    Some(Err(err)) => {
+                                        if out_tx
+                                            .send(WireMessage::SyncBarrierAck {
+                                                barrier_id,
+                                                ok: false,
+                                                error: Some(err),
+                                            })
+                                            .await
+                                            .is_err()
+                                        {
+                                            session_dead = true;
+                                            break;
+                                        }
                                     }
-                                } else {
-                                    still_waiting.push((barrier_id, prof_filter));
+                                    None => still_waiting.push((barrier_id, prof_filter)),
                                 }
                             }
                             if !session_dead {
@@ -3031,7 +4058,7 @@ pub fn start_guest_engine(
                             }
                         }
 
-                        if state.session_ready && !session_dead {
+                        if state.data_ready && !session_dead {
                             let batches_empty = batch_rx.is_empty();
                             let mut pending = std::mem::take(&mut deferred_waits);
                             let mut remaining = Vec::new();
@@ -3045,6 +4072,14 @@ pub fn start_guest_engine(
                                         let _ = reply.send(Err(anyhow!(
                                             "未找到同步工程: {}",
                                             prof_filter.clone().unwrap_or_default()
+                                        )));
+                                    }
+                                    WaitState::PeerFailed => {
+                                        let _ = reply.send(Err(anyhow!(
+                                            "{}",
+                                            state
+                                                .wait_failure_reason(&prof_filter)
+                                                .unwrap_or_else(|| "对端工程挂载失败".into())
                                         )));
                                     }
                                     WaitState::Idle if started.elapsed() >= Duration::from_millis(120) => {
@@ -3170,6 +4205,7 @@ mod tests {
             matcher: Arc::new(IgnoreMatcher::build(&[], &[]).unwrap()),
             suppressor: Arc::new(EchoSuppressor::default()),
             baseline: BaselineIndex::default(),
+            baseline_fingerprint: String::new(),
             state_path: PathBuf::new(),
             watcher: None,
             state_label: String::new(),
@@ -3177,6 +4213,7 @@ mod tests {
             bytes_synced: 0,
             conflicts: 0,
             reconciling: false,
+            peer_mount: PeerMount::Mounted,
             sent_files: HashMap::new(),
         }
     }
