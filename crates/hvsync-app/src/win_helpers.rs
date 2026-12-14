@@ -13,7 +13,7 @@ mod win {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DeleteMenu, GetSystemMenu, IsIconic, IsWindowVisible, MessageBoxW, PostMessageW,
         SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_SETFOREGROUND, MF_BYCOMMAND, SC_CLOSE,
-        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE,
+        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, WM_CLOSE,
     };
 
     static CONSOLE_ALLOCATED: AtomicBool = AtomicBool::new(false);
@@ -37,24 +37,23 @@ mod win {
             if visible {
                 let mut hwnd = GetConsoleWindow();
                 let mut newly_allocated = false;
-                if hwnd.is_null() {
-                    if AllocConsole() != 0 {
-                        newly_allocated = true;
-                        CONSOLE_ALLOCATED.store(true, Ordering::SeqCst);
-                        let _ = SetConsoleOutputCP(65001);
-                        let _ = SetConsoleCP(65001);
-                        let title: Vec<u16> = OsStr::new("hvsync 控制台日志（取消勾选「显示控制台」可隐藏）")
+                if hwnd.is_null() && AllocConsole() != 0 {
+                    newly_allocated = true;
+                    CONSOLE_ALLOCATED.store(true, Ordering::SeqCst);
+                    let _ = SetConsoleOutputCP(65001);
+                    let _ = SetConsoleCP(65001);
+                    let title: Vec<u16> =
+                        OsStr::new("hvsync 控制台日志（取消勾选「显示控制台」可隐藏）")
                             .encode_wide()
                             .chain(Some(0))
                             .collect();
-                        let _ = SetConsoleTitleW(title.as_ptr());
-                        hwnd = GetConsoleWindow();
-                        if !hwnd.is_null() {
-                            // Disable the console's X button so closing it won't kill the whole app.
-                            let menu = GetSystemMenu(hwnd, 0);
-                            if !menu.is_null() {
-                                DeleteMenu(menu, SC_CLOSE, MF_BYCOMMAND);
-                            }
+                    let _ = SetConsoleTitleW(title.as_ptr());
+                    hwnd = GetConsoleWindow();
+                    if !hwnd.is_null() {
+                        // Disable the console's X button so closing it won't kill the whole app.
+                        let menu = GetSystemMenu(hwnd, 0);
+                        if !menu.is_null() {
+                            DeleteMenu(menu, SC_CLOSE, MF_BYCOMMAND);
                         }
                     }
                 }

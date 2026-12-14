@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_HV_SERVICE_GUID: &str = "7f8e9a2c-4b51-4d3e-9a12-6c8f1e2b3d4a";
 pub const DEFAULT_TCP_LISTEN: &str = "0.0.0.0:24719";
 pub const DEFAULT_TCP_CONNECT: &str = "127.0.0.1:24719";
-pub const PROTOCOL_VERSION: u32 = 1;
+/// Bumped to 2 when the authenticated Hello handshake was introduced.
+pub const PROTOCOL_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum IgnorePreset {
@@ -102,6 +103,12 @@ pub struct TransportConfig {
     /// Guest TCP fallback connect address (e.g. "192.168.x.1:24719").
     #[serde(default = "default_tcp_connect")]
     pub tcp_connect_addr: String,
+    /// Shared secret that authenticates the peer over transports that are not inherently
+    /// private. Host and Guest must configure the same value. Empty means:
+    /// - Hyper-V Socket connections are accepted (VMBus is isolated to this host's VMs);
+    /// - TCP connections from non-loopback addresses are refused on the Host side.
+    #[serde(default)]
+    pub auth_token: String,
 }
 
 impl Default for TransportConfig {
@@ -112,6 +119,7 @@ impl Default for TransportConfig {
             enable_tcp: true,
             tcp_listen_addr: default_tcp_listen(),
             tcp_connect_addr: default_tcp_connect(),
+            auth_token: String::new(),
         }
     }
 }
@@ -133,18 +141,18 @@ pub struct ProfileConfig {
 }
 
 impl ProfileConfig {
-    pub fn new(name: impl Into<String>, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        host_path: impl Into<String>,
+        guest_path: impl Into<String>,
+    ) -> Self {
         Self {
             id: uuid::Uuid::new_v4().to_string(),
             name: name.into(),
             host_path: host_path.into(),
             guest_path: guest_path.into(),
             enabled: true,
-            presets: vec![
-                IgnorePreset::Rust,
-                IgnorePreset::Node,
-                IgnorePreset::Python,
-            ],
+            presets: vec![IgnorePreset::Rust, IgnorePreset::Node, IgnorePreset::Python],
             custom_ignores: Vec::new(),
             debounce_ms: default_debounce_ms(),
         }
@@ -219,8 +227,8 @@ impl AppConfig {
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("读取配置文件失败: {}", path.display()))?;
-        let cfg: AppConfig =
-            toml::from_str(&text).with_context(|| format!("解析配置文件失败: {}", path.display()))?;
+        let cfg: AppConfig = toml::from_str(&text)
+            .with_context(|| format!("解析配置文件失败: {}", path.display()))?;
         Ok(cfg)
     }
 

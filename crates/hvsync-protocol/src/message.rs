@@ -30,6 +30,12 @@ pub enum WireMessage {
         role: PeerRole,
         protocol_version: u32,
         machine_name: String,
+        /// Challenge chosen by the Host when accepting a connection (0 on the Guest echo).
+        nonce: u64,
+        /// Host -> Guest: whether the Host expects an authentication proof.
+        auth_required: bool,
+        /// BLAKE3(auth_token || nonce) presented by the connecting Guest.
+        auth_proof: Option<[u8; 32]>,
     },
     Ping {
         seq: u64,
@@ -99,6 +105,18 @@ pub enum WireMessage {
     FilePutEnd {
         profile_id: String,
         transfer_id: u64,
+    },
+    /// Sender -> Receiver: abandon an in-flight large-file transfer and remove its temp file.
+    FilePutAbort {
+        profile_id: String,
+        transfer_id: u64,
+    },
+    /// Receiver -> Sender: the content with this hash is now durably stored on the receiver,
+    /// so the sender may advance its synced baseline.
+    FileAck {
+        profile_id: String,
+        rel_path: String,
+        hash: [u8; 32],
     },
     DirCreate {
         profile_id: String,

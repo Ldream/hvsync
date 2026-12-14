@@ -52,7 +52,9 @@ where
     let mut first = Some(first);
     for _ in 0..PIPE_INSTANCES {
         let h = Arc::clone(&handler);
-        tokio::spawn(serve_pipe(first.take(), pipe_name.clone(), move |req| h(req)));
+        tokio::spawn(serve_pipe(first.take(), pipe_name.clone(), move |req| {
+            h(req)
+        }));
     }
 }
 

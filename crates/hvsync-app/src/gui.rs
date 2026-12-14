@@ -109,9 +109,10 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
     ];
     for path in cjk_candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert("win_cjk".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+            fonts.font_data.insert(
+                "win_cjk".to_owned(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
             fonts
                 .families
                 .entry(egui::FontFamily::Proportional)
@@ -127,9 +128,10 @@ pub(crate) fn configure_fonts(ctx: &egui::Context) {
     }
 
     if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
-        fonts
-            .font_data
-            .insert("consolas".to_owned(), Arc::new(egui::FontData::from_owned(bytes)));
+        fonts.font_data.insert(
+            "consolas".to_owned(),
+            Arc::new(egui::FontData::from_owned(bytes)),
+        );
         fonts
             .families
             .entry(egui::FontFamily::Monospace)
@@ -176,11 +178,7 @@ fn create_tray_icon_rgba() -> Icon {
     Icon::from_rgba(rgba, size as u32, size as u32).expect("valid tray icon")
 }
 
-fn restore_main_window(
-    main_hwnd: isize,
-    ctx: &egui::Context,
-    show_console_flag: &AtomicBool,
-) {
+fn restore_main_window(main_hwnd: isize, ctx: &egui::Context, show_console_flag: &AtomicBool) {
     show_and_focus_window(main_hwnd);
     if show_console_flag.load(Ordering::SeqCst) {
         set_console_visible(true);
@@ -362,7 +360,6 @@ impl HvSyncApp {
             }
         }
     }
-
 }
 
 impl eframe::App for HvSyncApp {
@@ -845,11 +842,24 @@ impl eframe::App for HvSyncApp {
                         ui.label("宿主机监听地址:");
                         ui.text_edit_singleline(&mut self.config.transport.tcp_listen_addr);
                     });
+                    ui.horizontal(|ui| {
+                        ui.label("认证令牌 (auth_token):");
+                        ui.text_edit_singleline(&mut self.config.transport.auth_token);
+                    });
                     ui.add_space(6.0);
                     ui.label(
-                        egui::RichText::new("注意：修改监听端口或 GUID 后请保存并重启 hvsync 生效。")
+                        egui::RichText::new(
+                            "注意：修改监听端口或 GUID 后请保存并重启 hvsync 生效；auth_token 保存后可立即用于后续握手。",
+                        )
                             .small()
                             .weak(),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "非本机 TCP 连接必须两端配置相同的 auth_token；留空时仅接受 Hyper-V Socket 与本机回环连接。",
+                        )
+                        .small()
+                        .weak(),
                     );
                     if ui.button("💾 保存传输配置").clicked() {
                         self.save_and_apply();
@@ -893,9 +903,7 @@ pub(crate) fn draw_activity_list(ui: &mut egui::Ui, snap: &EngineSnapshot) {
             ui.monospace(&act.timestamp);
             let (dir_txt, dir_col) = match act.direction {
                 SyncDirection::HostToGuest => ("Host → VM", egui::Color32::from_rgb(56, 189, 248)),
-                SyncDirection::GuestToHost => {
-                    ("VM → Host", egui::Color32::from_rgb(168, 85, 247))
-                }
+                SyncDirection::GuestToHost => ("VM → Host", egui::Color32::from_rgb(168, 85, 247)),
             };
             ui.colored_label(dir_col, dir_txt);
             ui.label(format!("[{}]", act.profile_name));

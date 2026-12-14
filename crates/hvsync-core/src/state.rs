@@ -21,7 +21,13 @@ impl BaselineIndex {
     pub fn state_file_path(state_dir: &Path, role_tag: &str, profile_id: &str) -> PathBuf {
         let safe_id: String = profile_id
             .chars()
-            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         state_dir.join(format!("{}_{}.state.bin", role_tag, safe_id))
     }
@@ -42,10 +48,10 @@ impl BaselineIndex {
         let bytes = bincode::serialize(self)?;
         let tmp = path.with_extension("bin.tmp");
         fs::write(&tmp, bytes)?;
-        let _ = fs::rename(&tmp, path).or_else(|_| {
+        fs::rename(&tmp, path).or_else(|_| {
             let _ = fs::remove_file(path);
             fs::rename(&tmp, path)
-        });
+        })?;
         Ok(())
     }
 

@@ -4,8 +4,8 @@ use crate::{gui, viewer, win_helpers};
 use anyhow::{anyhow, bail, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hvsync_core::{
-    acquire_single_instance, ipc_request, run_guest_daemon, start_guest_engine,
-    start_host_engine, EngineSnapshot,
+    acquire_single_instance, ipc_request, run_guest_daemon, start_guest_engine, start_host_engine,
+    EngineSnapshot,
 };
 use hvsync_protocol::hv_socket::{is_service_registered, register_service_guid};
 use hvsync_protocol::{AppConfig, IpcRequest, IpcResponse, PeerRole};
@@ -95,8 +95,8 @@ enum Commands {
 pub fn run_all_in_one() -> Result<()> {
     // Attach parent console when invoked with CLI arguments (not plain double-click GUI launch)
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    let is_gui_launch = raw_args.is_empty()
-        || (raw_args.len() == 1 && raw_args[0].eq_ignore_ascii_case("gui"));
+    let is_gui_launch =
+        raw_args.is_empty() || (raw_args.len() == 1 && raw_args[0].eq_ignore_ascii_case("gui"));
     if !is_gui_launch {
         win_helpers::attach_parent_console_if_needed();
     }
@@ -202,6 +202,9 @@ struct GuestTransportArgs {
     /// 禁用 TCP 回退，仅使用 Hyper-V Socket
     #[arg(long)]
     no_tcp: bool,
+    /// 共享认证令牌，需与宿主机 [transport] auth_token 一致（跨机 TCP 连接必需）
+    #[arg(long)]
+    token: Option<String>,
 }
 
 impl GuestTransportArgs {
@@ -217,6 +220,9 @@ impl GuestTransportArgs {
         }
         if self.no_tcp {
             config.transport.enable_tcp = false;
+        }
+        if let Some(token) = &self.token {
+            config.transport.auth_token = token.clone();
         }
     }
 }
@@ -404,7 +410,9 @@ fn run_guest_view(config_path: PathBuf, transport: GuestTransportArgs) -> Result
         Err(_) => {
             return match wait_for_guest_snapshot() {
                 Some(snapshot) => viewer::run_attached_viewer(snapshot),
-                None => Err(anyhow!("另一个虚拟机端同步进程已在运行，但它没有响应本地 IPC")),
+                None => Err(anyhow!(
+                    "另一个虚拟机端同步进程已在运行，但它没有响应本地 IPC"
+                )),
             };
         }
     };
@@ -420,9 +428,8 @@ fn run_guest_view(config_path: PathBuf, transport: GuestTransportArgs) -> Result
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let engine = rt.block_on(async {
-        start_guest_engine(config, AppConfig::default_state_dir(), true)
-    });
+    let engine =
+        rt.block_on(async { start_guest_engine(config, AppConfig::default_state_dir(), true) });
     let res = viewer::run_local_viewer(engine.handle.clone());
     engine.handle.shutdown();
     let _ = rt.block_on(engine.task);
@@ -514,7 +521,7 @@ fn cmd_wait(role: PeerRole, profile: Option<String>, timeout: u64) -> Result<()>
             role,
             IpcRequest::Wait {
                 profile,
-                timeout_ms: timeout * 1000,
+                timeout_ms: timeout.saturating_mul(1000),
             },
         )
         .await?

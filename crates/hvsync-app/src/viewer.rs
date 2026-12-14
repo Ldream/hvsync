@@ -87,7 +87,10 @@ fn spawn_snapshot_poller(
                 lost.store(!alive, Ordering::SeqCst);
 
                 // Pace the polling, but wake up immediately when the window closes.
-                if tokio::time::timeout(POLL_INTERVAL, stop.notified()).await.is_ok() {
+                if tokio::time::timeout(POLL_INTERVAL, stop.notified())
+                    .await
+                    .is_ok()
+                {
                     break;
                 }
             }
@@ -174,7 +177,9 @@ impl eframe::App for ViewerApp {
                 ui.separator();
                 let mode = match &self.source {
                     ViewSource::Local(_) => "同步引擎运行在本程序内（关闭窗口最小化到托盘）",
-                    ViewSource::Attached { .. } => "已挂接到正在运行的后台同步（关闭窗口不影响同步）",
+                    ViewSource::Attached { .. } => {
+                        "已挂接到正在运行的后台同步（关闭窗口不影响同步）"
+                    }
                 };
                 ui.label(egui::RichText::new(mode).weak());
             });

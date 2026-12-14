@@ -5,13 +5,14 @@
 ## 核心特性
 
 - **双端本地 NTFS 满速编译**：不走 SMB / 虚拟盘，宿主机与 VM 各自读写本地 SSD，彻底避免 Rust `target/`、Node `node_modules/` 等海量小文件导致的编译卡顿和文件锁死。
-- **事件最前端 O(1) 过滤 + 固件白名单**：内置 Rust / Node / Python / Go / 嵌入式忽略预设，支持 `.gitignore` 与 `!` 反向白名单（例如忽略 `build/` 同时放行 `!build/**/*.bin` / `.hex` / `.elf`）。
+- **事件最前端 O(1) 过滤 + 固件白名单**：内置 Rust / Node / Python / Go / 嵌入式忽略预设，支持 `.gitignore` 语法规则与 `!` 反向白名单（例如忽略 `build/` 同时放行 `!build/**/*.bin` / `.hex` / `.elf`）。注意：工程根目录下的 `.gitignore` 文件本身会作为普通文件同步，但不会被自动读取为过滤规则，规则来自预设与 GUI/配置中的自定义规则。
 - **Hyper-V Socket (`AF_HYPERV`) 零配置直连**：通过 VMBus 共享内存高速直传，无需配置 IP、防火墙，不怕 Hyper-V Default Switch 重启换 IP；同时保留 TCP 通道备选。
 - **Git & Worktree 友好**：强制永不同步 `.git/**/*.lock`；短防抖批处理并按安全顺序落盘 `.git/index` / `.git/HEAD`；GUI 内提供双端路径一致性提示。
 - **绿色单文件双角色**：同一个 `hvsync.exe`，宿主机双击启动图形界面+托盘，VM 内运行 `hvsync.exe guest` 启动无头后台，配置由宿主机统一热下发。
 - **可选的角色专用 exe**：同一次构建还产出 `hvsync-master.exe` / `hvsync-slave.exe` / `hvsync-slave-view-less.exe`，分别对应宿主机 GUI、VM 端只读监视窗、VM 端无界面后台。
 - **Agent 交接栅栏命令**：提供 `hvsync.exe wait` 命令，确认本机与对端所有待同步文件已 100% 原子落盘。
-- **并发冲突零丢代码**：基于 BLAKE3 轻量三向基线检测冲突，新版胜出并将旧版自动备份为 `<name>.conflict-<timestamp><ext>`。
+- **并发冲突零丢代码**：基于 BLAKE3 轻量三向基线检测冲突，新版胜出并将旧版自动备份为唯一的 `<name>.conflict-<timestamp>[-n]<ext>`（同一秒内多次冲突也不会互相覆盖）；只有收到对端落盘确认（`FileAck`）后，发送端基线才前移。
+- **传输安全**：握手阶段校验协议版本；非本机 TCP 连接必须两端配置相同的 `[transport] auth_token`，留空时宿主机拒绝非回环地址的 TCP 入站（Hyper-V Socket 与本机回环测试不受影响）。已存在的会话不会被新连接踢掉。
 
 ---
 
@@ -31,7 +32,22 @@
 
 # 或者：使用 TCP 备选连接宿主机
 .\hvsync.exe guest --no-hv --tcp <宿主机IP>:24719
+
+# 跨机 TCP 连接需要在双端配置相同的认证令牌（或在此处用 --token 指定）
+.\hvsync.exe guest --no-hv --tcp <宿主机IP>:24719 --token <共享令牌>
 ```
+
+### 安全配置（可选但推荐用于 TCP）
+在宿主机（GUI「传输设置」或 `hvsync.toml`）与虚拟机端（`hvsync.toml` 或 `--token`）配置相同的令牌：
+
+```toml
+[transport]
+auth_token = "请替换为随机长字符串"
+```
+
+握手阶段发送的是 `BLAKE3(auth_token || nonce)` 挑战响应，并不传输明文令牌；但当前版本不加密文件与控制消息本身，抓包者仍可能对弱令牌做离线暴力破解，因此请使用足够随机的长令牌，并仅在可信局域网/虚拟交换机中使用。Hyper-V Socket 依赖 VMBus 隔离，默认不强制令牌；Guest 侧配置了 `auth_token` 时会拒绝未启用认证的宿主机。
+
+> 协议版本已升级到 v2（带认证挑战的握手）：宿主机端与虚拟机端必须使用同一版本的可执行文件，旧版本连接会被握手阶段直接拒绝。
 
 > 可将 `hvsync.exe guest` 创建快捷方式放入 `shell:startup` 实现虚拟机开机自动静默连接。
 

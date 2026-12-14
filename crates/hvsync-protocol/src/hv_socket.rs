@@ -105,15 +105,8 @@ mod imp {
         };
         let wide = to_wide_null(&subkey);
         let mut hkey: HKEY = std::ptr::null_mut();
-        let rc = unsafe {
-            RegOpenKeyExW(
-                HKEY_LOCAL_MACHINE,
-                wide.as_ptr(),
-                0,
-                KEY_READ,
-                &mut hkey,
-            )
-        };
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide.as_ptr(), 0, KEY_READ, &mut hkey) };
         if rc == ERROR_SUCCESS {
             unsafe {
                 RegCloseKey(hkey);
@@ -216,14 +209,8 @@ mod imp {
                 .spawn(move || {
                     let mut buf = vec![0u8; IO_CHUNK_BYTES];
                     loop {
-                        let n = unsafe {
-                            recv(
-                                guard_r.sock,
-                                buf.as_mut_ptr(),
-                                buf.len() as i32,
-                                0,
-                            )
-                        };
+                        let n =
+                            unsafe { recv(guard_r.sock, buf.as_mut_ptr(), buf.len() as i32, 0) };
                         if n <= 0 {
                             break;
                         }
@@ -255,12 +242,7 @@ mod imp {
                         let mut sent = 0usize;
                         while sent < n {
                             let rc = unsafe {
-                                send(
-                                    guard_w.sock,
-                                    buf[sent..n].as_ptr(),
-                                    (n - sent) as i32,
-                                    0,
-                                )
+                                send(guard_w.sock, buf[sent..n].as_ptr(), (n - sent) as i32, 0)
                             };
                             if rc <= 0 {
                                 guard_w.close();

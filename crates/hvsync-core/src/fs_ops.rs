@@ -267,6 +267,40 @@ pub fn safe_delete_path(root: &Path, rel_path: &str) -> Result<bool> {
     Ok(true)
 }
 
+/// Build a conflict-copy relative path that does not exist yet, so two conflicts on the same
+/// file within the same second never overwrite each other's backup.
+pub fn unique_conflict_rel_path(root: &Path, rel_path: &str) -> Result<String> {
+    let ts = Local::now().format("%Y%m%d-%H%M%S").to_string();
+    let (dir, filename) = match rel_path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, rel_path),
+    };
+    let (stem, ext) = match filename.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
+        _ => (filename, None),
+    };
+    for suffix in 0u32..10_000 {
+        let counter = if suffix == 0 {
+            String::new()
+        } else {
+            format!("-{}", suffix)
+        };
+        let conflict_name = match ext {
+            Some(ext) => format!("{}.conflict-{}{}.{}", stem, ts, counter, ext),
+            None => format!("{}.conflict-{}{}", filename, ts, counter),
+        };
+        let conflict_rel = match dir {
+            Some(d) => format!("{}/{}", d, conflict_name),
+            None => conflict_name,
+        };
+        let dst = safe_join(root, &conflict_rel)?;
+        if !dst.exists() {
+            return Ok(conflict_rel);
+        }
+    }
+    bail!("无法为 {} 生成唯一的冲突备份文件名", rel_path)
+}
+
 /// Save a conflict backup copy of `root / rel_path` before overwriting it.
 /// Returns the conflict copy's relative path if created.
 pub fn save_conflict_copy(root: &Path, rel_path: &str) -> Result<Option<String>> {
@@ -274,19 +308,7 @@ pub fn save_conflict_copy(root: &Path, rel_path: &str) -> Result<Option<String>>
     if !src.is_file() {
         return Ok(None);
     }
-    let ts = Local::now().format("%Y%m%d-%H%M%S").to_string();
-    let (dir, filename) = match rel_path.rsplit_once('/') {
-        Some((d, f)) => (Some(d), f),
-        None => (None, rel_path),
-    };
-    let conflict_name = match filename.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{}.conflict-{}.{}", stem, ts, ext),
-        _ => format!("{}.conflict-{}", filename, ts),
-    };
-    let conflict_rel = match dir {
-        Some(d) => format!("{}/{}", d, conflict_name),
-        None => conflict_name,
-    };
+    let conflict_rel = unique_conflict_rel_path(root, rel_path)?;
     let dst = safe_join(root, &conflict_rel)?;
     retry_io(|| fs::copy(&src, &dst).map(|_| ()))
         .with_context(|| format!("创建冲突备份失败: {}", dst.display()))?;
@@ -356,5 +378,29 @@ impl EchoSuppressor {
     fn gc(map: &mut HashMap<String, SuppressedEntry>) {
         let now = Instant::now();
         map.retain(|_, v| now.duration_since(v.recorded_at) <= ECHO_TTL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn conflict_paths_do_not_collide_within_the_same_second() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        fs::write(root.join("a.txt"), b"x").unwrap();
+
+        let first = unique_conflict_rel_path(root, "a.txt").unwrap();
+        fs::write(root.join(&first), b"1").unwrap();
+        let second = unique_conflict_rel_path(root, "a.txt").unwrap();
+        assert_ne!(first, second, "two conflicts must not share a backup name");
+        assert!(first.contains(".conflict-"));
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/main.rs"), b"x").unwrap();
+        let nested = unique_conflict_rel_path(root, "src/main.rs").unwrap();
+        assert!(nested.starts_with("src/main.conflict-"));
+        assert!(nested.ends_with(".rs"));
     }
 }

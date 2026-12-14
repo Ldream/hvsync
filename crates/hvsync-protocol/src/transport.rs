@@ -19,6 +19,18 @@ impl TransportStream {
         }
     }
 
+    /// True when the transport is inherently local to this machine: VMBus (Hyper-V Socket)
+    /// or a TCP connection whose peer address is a loopback address.
+    pub fn is_local_transport(&self) -> bool {
+        match self {
+            TransportStream::HyperV(_) => true,
+            TransportStream::Tcp(s) => s
+                .peer_addr()
+                .map(|addr| addr.ip().is_loopback())
+                .unwrap_or(false),
+        }
+    }
+
     pub async fn connect_hyperv(service_guid: &str) -> Result<Self> {
         let s = HvSocketStream::connect_parent(service_guid).await?;
         Ok(TransportStream::HyperV(s))
@@ -80,7 +92,9 @@ pub enum TransportListener {
 
 impl TransportListener {
     pub fn bind_hyperv(service_guid: &str) -> Result<Self> {
-        Ok(TransportListener::HyperV(HvSocketListener::bind(service_guid)?))
+        Ok(TransportListener::HyperV(HvSocketListener::bind(
+            service_guid,
+        )?))
     }
 
     pub async fn bind_tcp(addr: &str) -> Result<Self> {
