@@ -16,10 +16,14 @@ use hvsync_protocol::{
         FileMeta, IpcRequest, IpcResponse, PeerRole, ProfileRuntimeStatus, WireMessage,
         SMALL_FILE_THRESHOLD, STREAM_CHUNK_SIZE,
     },
+    snapshot::{
+        EngineSnapshot, MAX_ACTIVITY_ENTRIES, MAX_CONFLICT_ENTRIES, MAX_LOG_ENTRIES,
+    },
     transport::{TransportListener, TransportStream},
+    ActivityEntry, ConflictRecord, LogEntry, LogLevel, SyncDirection,
 };
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -27,105 +31,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
-
-const MAX_LOG_ENTRIES: usize = 300;
-const MAX_ACTIVITY_ENTRIES: usize = 200;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncDirection {
-    HostToGuest,
-    GuestToHost,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LogLevel {
-    Info,
-    Warn,
-    Error,
-}
-
-#[derive(Debug, Clone)]
-pub struct LogEntry {
-    pub timestamp: String,
-    pub level: LogLevel,
-    pub message: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct ActivityEntry {
-    pub timestamp: String,
-    pub profile_id: String,
-    pub profile_name: String,
-    pub rel_path: String,
-    pub direction: SyncDirection,
-    pub action: String,
-    pub bytes: u64,
-}
-
-#[derive(Debug, Clone)]
-pub struct ConflictRecord {
-    pub timestamp: String,
-    pub profile_id: String,
-    pub profile_name: String,
-    pub rel_path: String,
-    pub backup_path: String,
-}
-
-#[derive(Debug, Clone)]
-pub struct EngineSnapshot {
-    pub role: PeerRole,
-    pub connected: bool,
-    pub transport_label: String,
-    pub peer_name: Option<String>,
-    pub global_paused: bool,
-    pub hv_listening: bool,
-    pub tcp_listening: bool,
-    pub tx_bytes_total: u64,
-    pub rx_bytes_total: u64,
-    pub profiles: Vec<ProfileRuntimeStatus>,
-    pub activities: VecDeque<ActivityEntry>,
-    pub logs: VecDeque<LogEntry>,
-    pub conflicts: Vec<ConflictRecord>,
-}
-
-impl EngineSnapshot {
-    fn new(role: PeerRole) -> Self {
-        Self {
-            role,
-            connected: false,
-            transport_label: "未连接".into(),
-            peer_name: None,
-            global_paused: false,
-            hv_listening: false,
-            tcp_listening: false,
-            tx_bytes_total: 0,
-            rx_bytes_total: 0,
-            profiles: Vec::new(),
-            activities: VecDeque::with_capacity(MAX_ACTIVITY_ENTRIES),
-            logs: VecDeque::with_capacity(MAX_LOG_ENTRIES),
-            conflicts: Vec::new(),
-        }
-    }
-
-    fn push_log(&mut self, level: LogLevel, message: impl Into<String>) {
-        let entry = LogEntry {
-            timestamp: Local::now().format("%H:%M:%S").to_string(),
-            level,
-            message: message.into(),
-        };
-        if self.logs.len() >= MAX_LOG_ENTRIES {
-            self.logs.pop_front();
-        }
-        self.logs.push_back(entry);
-    }
-
-    fn push_activity(&mut self, entry: ActivityEntry) {
-        if self.activities.len() >= MAX_ACTIVITY_ENTRIES {
-            self.activities.pop_front();
-        }
-        self.activities.push_back(entry);
-    }
-}
 
 #[derive(Debug, Clone)]
 pub enum EngineEvent {
@@ -144,6 +49,32 @@ enum ControlCommand {
         reply: oneshot::Sender<Result<u64>>,
     },
     Shutdown,
+}
+
+fn push_log(snap: &mut EngineSnapshot, level: LogLevel, message: impl Into<String>) {
+    let entry = LogEntry {
+        timestamp: Local::now().format("%H:%M:%S").to_string(),
+        level,
+        message: message.into(),
+    };
+    if snap.logs.len() >= MAX_LOG_ENTRIES {
+        snap.logs.pop_front();
+    }
+    snap.logs.push_back(entry);
+}
+
+fn push_activity(snap: &mut EngineSnapshot, entry: ActivityEntry) {
+    if snap.activities.len() >= MAX_ACTIVITY_ENTRIES {
+        snap.activities.pop_front();
+    }
+    snap.activities.push_back(entry);
+}
+
+fn push_conflict(snap: &mut EngineSnapshot, rec: ConflictRecord) {
+    if snap.conflicts.len() >= MAX_CONFLICT_ENTRIES {
+        snap.conflicts.remove(0);
+    }
+    snap.conflicts.push(rec);
 }
 
 /// Handle used by GUI / CLI / tests to inspect state and control the running engine.
@@ -211,9 +142,30 @@ impl SyncHandle {
     }
 }
 
-pub struct HostRuntime {
+/// Running sync engine (Host or Guest): a control/inspection handle plus its tokio task.
+pub struct EngineRuntime {
     pub handle: SyncHandle,
     pub task: tokio::task::JoinHandle<()>,
+}
+
+/// Answer one local IPC request (`hvsync status` / `wait` / monitor window) against a running engine.
+pub async fn handle_ipc_request(handle: SyncHandle, req: IpcRequest) -> IpcResponse {
+    match req {
+        IpcRequest::Status => handle.ipc_status(),
+        IpcRequest::Snapshot => IpcResponse::Snapshot(Box::new(handle.snapshot())),
+        IpcRequest::Wait {
+            profile,
+            timeout_ms,
+        } => match handle
+            .wait_synced(profile, Duration::from_millis(timeout_ms))
+            .await
+        {
+            Ok(elapsed_ms) => IpcResponse::WaitOk { elapsed_ms },
+            Err(e) => IpcResponse::Error {
+                message: e.to_string(),
+            },
+        },
+    }
 }
 
 struct ActiveProfile {
@@ -343,6 +295,7 @@ impl ActiveProfile {
         ProfileRuntimeStatus {
             id: self.id.clone(),
             name: self.name.clone(),
+            local_path: self.root.display().to_string(),
             enabled: self.enabled,
             paused: self.paused,
             state: if !self.enabled {
@@ -442,7 +395,7 @@ impl SharedState {
             LogLevel::Warn => tracing::warn!("{}", msg_s),
             LogLevel::Error => tracing::error!("{}", msg_s),
         }
-        self.snapshot.write().unwrap().push_log(level, msg_s);
+        push_log(&mut self.snapshot.write().unwrap(), level, msg_s);
         self.notify_ui();
     }
 
@@ -478,7 +431,7 @@ impl SharedState {
             action: action.to_string(),
             bytes,
         };
-        self.snapshot.write().unwrap().push_activity(entry);
+        push_activity(&mut self.snapshot.write().unwrap(), entry);
     }
 
     fn record_conflict(&mut self, profile_id: &str, rel_path: &str, backup_path: &str) {
@@ -498,7 +451,7 @@ impl SharedState {
             rel_path: rel_path.to_string(),
             backup_path: backup_path.to_string(),
         };
-        self.snapshot.write().unwrap().conflicts.push(rec);
+        push_conflict(&mut self.snapshot.write().unwrap(), rec);
         self.log(
             LogLevel::Warn,
             format!(
@@ -562,6 +515,13 @@ impl SharedState {
         batch_tx: &mpsc::UnboundedSender<WatchBatch>,
         out_tx: &mpsc::Sender<WireMessage>,
     ) {
+        // The Host re-sends the whole list on every config reload or pause toggle; keep the counters.
+        let old_stats: HashMap<String, (u64, u64, usize)> = self
+            .profiles
+            .iter()
+            .map(|(k, v)| (k.clone(), (v.files_synced, v.bytes_synced, v.conflicts)))
+            .collect();
+
         for p in self.profiles.values() {
             p.save_baseline();
         }
@@ -572,7 +532,12 @@ impl SharedState {
             let id = spec.id.clone();
             let name = spec.name.clone();
             match ActiveProfile::from_guest_spec(&spec, &self.state_dir, batch_tx) {
-                Ok(active) => {
+                Ok(mut active) => {
+                    if let Some((f, b, c)) = old_stats.get(&spec.id) {
+                        active.files_synced = *f;
+                        active.bytes_synced = *b;
+                        active.conflicts = *c;
+                    }
                     self.profile_order.push(active.id.clone());
                     self.profiles.insert(active.id.clone(), active);
                     self.log(
@@ -1576,7 +1541,7 @@ fn machine_name() -> String {
 }
 
 /// Start the Host sync engine (with Hyper-V Socket + optional TCP listeners + Local IPC).
-pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool) -> HostRuntime {
+pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool) -> EngineRuntime {
     let snapshot = Arc::new(RwLock::new(EngineSnapshot::new(PeerRole::Host)));
     let repaint_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ControlCommand>();
@@ -1590,24 +1555,7 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
     if enable_ipc {
         let ipc_handle = handle.clone();
         spawn_ipc_server(PeerRole::Host, move |req| {
-            let h = ipc_handle.clone();
-            async move {
-                match req {
-                    IpcRequest::Status => h.ipc_status(),
-                    IpcRequest::Wait {
-                        profile,
-                        timeout_ms,
-                    } => match h
-                        .wait_synced(profile, Duration::from_millis(timeout_ms))
-                        .await
-                    {
-                        Ok(elapsed_ms) => IpcResponse::WaitOk { elapsed_ms },
-                        Err(e) => IpcResponse::Error {
-                            message: e.to_string(),
-                        },
-                    },
-                }
-            }
+            handle_ipc_request(ipc_handle.clone(), req)
         });
     }
 
@@ -1890,16 +1838,96 @@ pub fn start_host_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool
         }
     });
 
-    HostRuntime { handle, task }
+    EngineRuntime { handle, task }
 }
 
-/// Run the headless Guest daemon inside the Hyper-V VM (auto-connects via Hyper-V Socket or TCP).
-pub async fn run_guest_daemon(
-    config: AppConfig,
-    state_dir: PathBuf,
-    enable_ipc: bool,
-    mut shutdown_rx: Option<oneshot::Receiver<()>>,
-) -> Result<()> {
+/// Upper bound for one connect attempt. A TCP connect to an unreachable Host can otherwise hang
+/// for the whole SYN timeout (~20 s on Windows).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Try Hyper-V Socket first, then TCP fallback, each bounded by `CONNECT_TIMEOUT`.
+async fn connect_to_host(config: &AppConfig) -> Option<TransportStream> {
+    if config.transport.enable_hyperv {
+        if let Ok(Ok(s)) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TransportStream::connect_hyperv(&config.transport.hyperv_service_guid),
+        )
+        .await
+        {
+            return Some(s);
+        }
+    }
+    if config.transport.enable_tcp {
+        if let Ok(Ok(s)) = tokio::time::timeout(
+            CONNECT_TIMEOUT,
+            TransportStream::connect_tcp(&config.transport.tcp_connect_addr),
+        )
+        .await
+        {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Handle a control command that arrived while no Host is connected.
+/// Returns `true` when the engine should exit.
+fn handle_cmd_while_disconnected(cmd: ControlCommand) -> bool {
+    match cmd {
+        ControlCommand::Shutdown => true,
+        // Same as the Host engine: never let `wait` hang until a Host shows up.
+        ControlCommand::WaitSynced { reply, .. } => {
+            let _ = reply.send(Err(anyhow!("宿主机尚未连接")));
+            false
+        }
+        _ => false,
+    }
+}
+
+enum HostConnection {
+    Connected(TransportStream),
+    Stopped,
+}
+
+/// Connect to the Host, retrying with backoff. Control commands are answered for the whole time,
+/// so `Shutdown` is immediate and `wait` fails fast even mid-connect.
+async fn await_host(
+    config: &AppConfig,
+    cmd_rx: &mut mpsc::UnboundedReceiver<ControlCommand>,
+    backoff_ms: &mut u64,
+) -> HostConnection {
+    loop {
+        let attempt = connect_to_host(config);
+        tokio::pin!(attempt);
+        let got_stream = loop {
+            tokio::select! {
+                stream = &mut attempt => break stream,
+                Some(cmd) = cmd_rx.recv() => {
+                    if handle_cmd_while_disconnected(cmd) {
+                        return HostConnection::Stopped;
+                    }
+                }
+            }
+        };
+        if let Some(stream) = got_stream {
+            return HostConnection::Connected(stream);
+        }
+
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(*backoff_ms)) => {
+                *backoff_ms = (*backoff_ms * 2).min(2000);
+            }
+            Some(cmd) = cmd_rx.recv() => {
+                if handle_cmd_while_disconnected(cmd) {
+                    return HostConnection::Stopped;
+                }
+            }
+        }
+    }
+}
+
+/// Start the Guest sync engine: headless, auto-connects to the Host via Hyper-V Socket or TCP.
+pub fn start_guest_engine(config: AppConfig, state_dir: PathBuf, enable_ipc: bool) -> EngineRuntime {
     let snapshot = Arc::new(RwLock::new(EngineSnapshot::new(PeerRole::Guest)));
     let repaint_cb: Arc<RwLock<Option<Arc<dyn Fn() + Send + Sync>>>> = Arc::new(RwLock::new(None));
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<ControlCommand>();
@@ -1913,202 +1941,183 @@ pub async fn run_guest_daemon(
     if enable_ipc {
         let ipc_handle = handle.clone();
         spawn_ipc_server(PeerRole::Guest, move |req| {
-            let h = ipc_handle.clone();
-            async move {
-                match req {
-                    IpcRequest::Status => h.ipc_status(),
-                    IpcRequest::Wait {
-                        profile,
-                        timeout_ms,
-                    } => match h
-                        .wait_synced(profile, Duration::from_millis(timeout_ms))
-                        .await
-                    {
-                        Ok(elapsed_ms) => IpcResponse::WaitOk { elapsed_ms },
-                        Err(e) => IpcResponse::Error {
-                            message: e.to_string(),
-                        },
-                    },
-                }
-            }
+            handle_ipc_request(ipc_handle.clone(), req)
         });
     }
 
-    let mut state = SharedState::new(
-        PeerRole::Guest,
-        config.clone(),
-        state_dir,
-        Arc::clone(&snapshot),
-        Arc::clone(&repaint_cb),
-    );
-    let (batch_tx, mut batch_rx) = mpsc::unbounded_channel::<WatchBatch>();
-    let mut backoff_ms = 300u64;
+    let task = tokio::spawn(async move {
+        let mut state = SharedState::new(
+            PeerRole::Guest,
+            config.clone(),
+            state_dir,
+            Arc::clone(&snapshot),
+            Arc::clone(&repaint_cb),
+        );
+        let (batch_tx, mut batch_rx) = mpsc::unbounded_channel::<WatchBatch>();
+        let mut backoff_ms = 300u64;
 
-    loop {
-        if let Some(rx) = shutdown_rx.as_mut() {
-            if rx.try_recv().is_ok() {
+        loop {
+            let stream = match await_host(&config, &mut cmd_rx, &mut backoff_ms).await {
+                HostConnection::Connected(stream) => stream,
+                HostConnection::Stopped => break,
+            };
+
+            backoff_ms = 300;
+            let label = stream.label().to_string();
+            state.log(LogLevel::Info, format!("已通过 {} 连接到宿主机", label));
+            {
+                let mut snap = snapshot.write().unwrap();
+                snap.connected = true;
+                snap.transport_label = label;
+            }
+
+            let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(2048);
+            let (msg_tx, mut msg_rx) = mpsc::channel::<WireMessage>(2048);
+            let (mut rd, mut wr) = tokio::io::split(stream);
+            let tx_cnt = Arc::clone(&state.tx_counter);
+            let rx_cnt = Arc::clone(&state.rx_counter);
+
+            let wt = tokio::spawn(async move {
+                while let Some(msg) = out_rx.recv().await {
+                    match write_message(&mut wr, &msg).await {
+                        Ok(n) => {
+                            tx_cnt.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            let rt = tokio::spawn(async move {
+                loop {
+                    match read_message::<_, WireMessage>(&mut rd).await {
+                        Ok(Some(msg)) => {
+                            rx_cnt.fetch_add(1, Ordering::Relaxed);
+                            if msg_tx.send(msg).await.is_err() {
+                                break;
+                            }
+                        }
+                        _ => break,
+                    }
+                }
+            });
+
+            let _ = out_tx.try_send(WireMessage::Hello {
+                role: PeerRole::Guest,
+                protocol_version: PROTOCOL_VERSION,
+                machine_name: machine_name(),
+            });
+
+            let mut deferred_waits: Vec<(Option<String>, Instant, Duration, oneshot::Sender<Result<u64>>)> =
+                Vec::new();
+            let mut should_exit = false;
+            let mut tick = tokio::time::interval(Duration::from_millis(80));
+
+            loop {
+                tokio::select! {
+                    maybe_msg = msg_rx.recv() => {
+                        match maybe_msg {
+                            Some(msg) => {
+                                state.handle_wire_message(msg, &batch_tx, &out_tx);
+                            }
+                            None => {
+                                state.log(LogLevel::Warn, "与宿主机连接已断开，准备自动重连...");
+                                break;
+                            }
+                        }
+                    }
+                    Some(batch) = batch_rx.recv() => {
+                        for rel in batch.rel_paths {
+                            state.send_local_path(&batch.profile_id, &rel, &out_tx, true);
+                        }
+                        state.sync_snapshot();
+                    }
+                    Some(cmd) = cmd_rx.recv() => {
+                        match cmd {
+                            ControlCommand::WaitSynced { profile, timeout, reply } => {
+                                deferred_waits.push((profile, Instant::now(), timeout, reply));
+                            }
+                            ControlCommand::Shutdown => {
+                                should_exit = true;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ = tick.tick() => {
+                        let mut remaining = Vec::new();
+                        for (prof_filter, started, timeout, reply) in deferred_waits.drain(..) {
+                            if started.elapsed() >= timeout {
+                                let _ = reply.send(Err(anyhow!("等待同步超时")));
+                            } else if state.is_idle_for_wait(&prof_filter) && started.elapsed() >= Duration::from_millis(120) {
+                                let bid = state.next_barrier_id;
+                                state.next_barrier_id += 1;
+                                state.pending_barriers.insert(bid, (started, reply));
+                                let _ = out_tx.try_send(WireMessage::SyncBarrier {
+                                    profile_id: prof_filter,
+                                    barrier_id: bid,
+                                });
+                            } else {
+                                remaining.push((prof_filter, started, timeout, reply));
+                            }
+                        }
+                        deferred_waits = remaining;
+                        state.sync_snapshot();
+                    }
+                }
+            }
+
+            wt.abort();
+            rt.abort();
+            // Same as the Host engine: a `wait` whose barrier is still outstanding must not hang
+            // until the next session (which will never acknowledge the old barrier id).
+            for (_, (_, tx)) in state.pending_barriers.drain() {
+                let _ = tx.send(Err(anyhow!("同步等待期间宿主机断开连接")));
+            }
+            for p in state.profiles.values() {
+                p.save_baseline();
+            }
+            {
+                let mut snap = snapshot.write().unwrap();
+                snap.connected = false;
+                snap.transport_label = "重连中...".into();
+                snap.peer_name = None;
+            }
+            state.sync_snapshot();
+            if should_exit {
                 break;
             }
         }
 
-        // Try Hyper-V Socket first, then TCP fallback
-        let mut connected_stream: Option<TransportStream> = None;
-        if config.transport.enable_hyperv {
-            if let Ok(s) =
-                TransportStream::connect_hyperv(&config.transport.hyperv_service_guid).await
-            {
-                connected_stream = Some(s);
-            }
-        }
-        if connected_stream.is_none() && config.transport.enable_tcp {
-            if let Ok(s) = TransportStream::connect_tcp(&config.transport.tcp_connect_addr).await {
-                connected_stream = Some(s);
-            }
-        }
-
-        let Some(stream) = connected_stream else {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_millis(backoff_ms)) => {
-                    backoff_ms = (backoff_ms * 2).min(2000);
-                }
-                _ = async {
-                    match shutdown_rx.as_mut() {
-                        Some(rx) => { let _ = rx.await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => break,
-            }
-            continue;
-        };
-
-        backoff_ms = 300;
-        let label = stream.label().to_string();
-        state.log(LogLevel::Info, format!("已通过 {} 连接到宿主机", label));
-        {
-            let mut snap = snapshot.write().unwrap();
-            snap.connected = true;
-            snap.transport_label = label;
-        }
-
-        let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(2048);
-        let (msg_tx, mut msg_rx) = mpsc::channel::<WireMessage>(2048);
-        let (mut rd, mut wr) = tokio::io::split(stream);
-        let tx_cnt = Arc::clone(&state.tx_counter);
-        let rx_cnt = Arc::clone(&state.rx_counter);
-
-        let wt = tokio::spawn(async move {
-            while let Some(msg) = out_rx.recv().await {
-                match write_message(&mut wr, &msg).await {
-                    Ok(n) => {
-                        tx_cnt.fetch_add(n as u64, Ordering::Relaxed);
-                    }
-                    Err(_) => break,
-                }
-            }
-        });
-        let rt = tokio::spawn(async move {
-            loop {
-                match read_message::<_, WireMessage>(&mut rd).await {
-                    Ok(Some(msg)) => {
-                        rx_cnt.fetch_add(1, Ordering::Relaxed);
-                        if msg_tx.send(msg).await.is_err() {
-                            break;
-                        }
-                    }
-                    _ => break,
-                }
-            }
-        });
-
-        let _ = out_tx.try_send(WireMessage::Hello {
-            role: PeerRole::Guest,
-            protocol_version: PROTOCOL_VERSION,
-            machine_name: machine_name(),
-        });
-
-        let mut deferred_waits: Vec<(Option<String>, Instant, Duration, oneshot::Sender<Result<u64>>)> =
-            Vec::new();
-        let mut tick = tokio::time::interval(Duration::from_millis(80));
-        let mut should_exit = false;
-
-        loop {
-            tokio::select! {
-                maybe_msg = msg_rx.recv() => {
-                    match maybe_msg {
-                        Some(msg) => {
-                            state.handle_wire_message(msg, &batch_tx, &out_tx);
-                        }
-                        None => {
-                            state.log(LogLevel::Warn, "与宿主机连接已断开，准备自动重连...");
-                            break;
-                        }
-                    }
-                }
-                Some(batch) = batch_rx.recv() => {
-                    for rel in batch.rel_paths {
-                        state.send_local_path(&batch.profile_id, &rel, &out_tx, true);
-                    }
-                    state.sync_snapshot();
-                }
-                Some(cmd) = cmd_rx.recv() => {
-                    match cmd {
-                        ControlCommand::WaitSynced { profile, timeout, reply } => {
-                            deferred_waits.push((profile, Instant::now(), timeout, reply));
-                        }
-                        ControlCommand::Shutdown => {
-                            should_exit = true;
-                            break;
-                        }
-                        _ => {}
-                    }
-                }
-                _ = tick.tick() => {
-                    let mut remaining = Vec::new();
-                    for (prof_filter, started, timeout, reply) in deferred_waits.drain(..) {
-                        if started.elapsed() >= timeout {
-                            let _ = reply.send(Err(anyhow!("等待同步超时")));
-                        } else if state.is_idle_for_wait(&prof_filter) && started.elapsed() >= Duration::from_millis(120) {
-                            let bid = state.next_barrier_id;
-                            state.next_barrier_id += 1;
-                            state.pending_barriers.insert(bid, (started, reply));
-                            let _ = out_tx.try_send(WireMessage::SyncBarrier {
-                                profile_id: prof_filter,
-                                barrier_id: bid,
-                            });
-                        } else {
-                            remaining.push((prof_filter, started, timeout, reply));
-                        }
-                    }
-                    deferred_waits = remaining;
-                    state.sync_snapshot();
-                }
-                _ = async {
-                    match shutdown_rx.as_mut() {
-                        Some(rx) => { let _ = rx.await; }
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    should_exit = true;
-                    break;
-                }
-            }
-        }
-
-        wt.abort();
-        rt.abort();
         for p in state.profiles.values() {
             p.save_baseline();
         }
-        {
-            let mut snap = snapshot.write().unwrap();
-            snap.connected = false;
-            snap.transport_label = "重连中...".into();
-            snap.peer_name = None;
-        }
-        if should_exit {
-            break;
-        }
-    }
+    });
 
-    Ok(())
+    EngineRuntime { handle, task }
+}
+
+/// Run the headless Guest daemon until `shutdown_rx` fires (forever when it is `None`).
+pub async fn run_guest_daemon(
+    config: AppConfig,
+    state_dir: PathBuf,
+    enable_ipc: bool,
+    mut shutdown_rx: Option<oneshot::Receiver<()>>,
+) -> Result<()> {
+    let engine = start_guest_engine(config, state_dir, enable_ipc);
+    let stopped = async {
+        match shutdown_rx.as_mut() {
+            Some(rx) => {
+                let _ = rx.await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let mut task = engine.task;
+    tokio::select! {
+        _ = stopped => engine.handle.shutdown(),
+        // The engine ended on its own; never keep waiting for a stop signal that cannot matter.
+        r = &mut task => return r.map_err(|e| anyhow!("Guest 同步引擎异常退出: {}", e)),
+    }
+    task.await
+        .map_err(|e| anyhow!("Guest 同步引擎异常退出: {}", e))
 }

@@ -4,7 +4,7 @@ use crate::win_helpers::{
 };
 use anyhow::Result;
 use eframe::egui;
-use hvsync_core::{LogLevel, SyncDirection, SyncHandle};
+use hvsync_core::{EngineSnapshot, LogLevel, SyncDirection, SyncHandle};
 use hvsync_protocol::hv_socket::is_service_registered;
 use hvsync_protocol::{AppConfig, IgnorePreset, ProfileConfig};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -16,17 +16,25 @@ use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BottomTab {
+pub(crate) enum BottomTab {
     Activity,
     Logs,
     Conflicts,
 }
 
-struct TrayHolder {
+pub(crate) struct TrayHolder {
     _tray: TrayIcon,
 }
 
-fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+/// User-visible strings that differ between the Host tray and the Guest monitor tray.
+pub(crate) struct TrayLabels {
+    /// Tooltip of the tray icon.
+    pub(crate) tooltip: &'static str,
+    /// Menu entry that re-shows the main window.
+    pub(crate) open: &'static str,
+}
+
+pub(crate) fn extract_win32_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
     #[cfg(windows)]
     {
         if let Ok(wh) = cc.window_handle() {
@@ -69,6 +77,11 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf, handle: SyncHandle) -> R
                 handle.clone(),
                 allow_exit.clone(),
                 show_console_flag.clone(),
+                TrayLabels {
+                    tooltip: "hvsync — Hyper-V 高速工程同步",
+                    open: "打开 hvsync 主界面",
+                },
+                true,
             );
             let app = HvSyncApp::new(
                 config,
@@ -84,7 +97,7 @@ pub fn run_gui(config: AppConfig, config_path: PathBuf, handle: SyncHandle) -> R
     .map_err(|e| anyhow::anyhow!("启动 egui 窗口失败: {}", e))
 }
 
-fn configure_fonts(ctx: &egui::Context) {
+pub(crate) fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 
     // Load Windows system Chinese font (Microsoft YaHei / SimHei) for crisp Chinese text
@@ -127,7 +140,7 @@ fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn configure_style(ctx: &egui::Context) {
+pub(crate) fn configure_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -177,15 +190,18 @@ fn restore_main_window(
     ctx.request_repaint();
 }
 
-fn create_tray(
+/// `with_pause` is off for the Guest monitor tray: pausing is a Host-side decision.
+pub(crate) fn create_tray(
     main_hwnd: isize,
     ctx: egui::Context,
     handle: SyncHandle,
     allow_exit: Arc<AtomicBool>,
     show_console_flag: Arc<AtomicBool>,
+    labels: TrayLabels,
+    with_pause: bool,
 ) -> Option<TrayHolder> {
     let menu = Menu::new();
-    let item_show = MenuItem::new("打开 hvsync 主界面", true, None);
+    let item_show = MenuItem::new(labels.open, true, None);
     let item_pause = MenuItem::new("暂停 / 恢复全部同步", true, None);
     let item_quit = MenuItem::new("退出 hvsync", true, None);
 
@@ -194,7 +210,9 @@ fn create_tray(
     let id_quit = item_quit.id().clone();
 
     let _ = menu.append(&item_show);
-    let _ = menu.append(&item_pause);
+    if with_pause {
+        let _ = menu.append(&item_pause);
+    }
     let _ = menu.append(&PredefinedMenuItem::separator());
     let _ = menu.append(&item_quit);
 
@@ -236,7 +254,7 @@ fn create_tray(
     }));
 
     let tray = TrayIconBuilder::new()
-        .with_tooltip("hvsync — Hyper-V 高速工程同步")
+        .with_tooltip(labels.tooltip)
         .with_icon(create_tray_icon_rgba())
         .with_menu(Box::new(menu))
         .with_menu_on_left_click(false)
@@ -793,67 +811,13 @@ impl eframe::App for HvSyncApp {
             });
             ui.add_space(4.0);
 
+            // Newest entries first, so the list starts at the top instead of sticking to the bottom.
             egui::ScrollArea::vertical()
                 .id_salt("bottom_panel_scroll")
-                .stick_to_bottom(true)
                 .show(ui, |ui| match self.bottom_tab {
-                    BottomTab::Activity => {
-                        if snap.activities.is_empty() {
-                            ui.label(egui::RichText::new("暂无同步记录...").weak());
-                        }
-                        for act in snap.activities.iter().rev() {
-                            ui.horizontal(|ui| {
-                                ui.monospace(&act.timestamp);
-                                let (dir_txt, dir_col) = match act.direction {
-                                    SyncDirection::HostToGuest => {
-                                        ("Host → VM", egui::Color32::from_rgb(56, 189, 248))
-                                    }
-                                    SyncDirection::GuestToHost => {
-                                        ("VM → Host", egui::Color32::from_rgb(168, 85, 247))
-                                    }
-                                };
-                                ui.colored_label(dir_col, dir_txt);
-                                ui.label(format!("[{}]", act.profile_name));
-                                ui.label(&act.action);
-                                ui.monospace(&act.rel_path);
-                                if act.bytes > 0 {
-                                    ui.label(
-                                        egui::RichText::new(format_bytes(act.bytes)).small().weak(),
-                                    );
-                                }
-                            });
-                        }
-                    }
-                    BottomTab::Logs => {
-                        for log in snap.logs.iter().rev() {
-                            ui.horizontal(|ui| {
-                                ui.monospace(&log.timestamp);
-                                let col = match log.level {
-                                    LogLevel::Info => egui::Color32::LIGHT_GRAY,
-                                    LogLevel::Warn => egui::Color32::from_rgb(245, 158, 11),
-                                    LogLevel::Error => egui::Color32::from_rgb(239, 68, 68),
-                                };
-                                ui.colored_label(col, &log.message);
-                            });
-                        }
-                    }
-                    BottomTab::Conflicts => {
-                        if snap.conflicts.is_empty() {
-                            ui.label(egui::RichText::new("暂无并发修改冲突，一切正常。").weak());
-                        }
-                        for c in &snap.conflicts {
-                            ui.horizontal(|ui| {
-                                ui.monospace(&c.timestamp);
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(239, 68, 68),
-                                    format!("[{}]", c.profile_name),
-                                );
-                                ui.monospace(&c.rel_path);
-                                ui.label("→ 备份:");
-                                ui.monospace(&c.backup_path);
-                            });
-                        }
-                    }
+                    BottomTab::Activity => draw_activity_list(ui, &snap),
+                    BottomTab::Logs => draw_log_list(ui, &snap),
+                    BottomTab::Conflicts => draw_conflict_list(ui, &snap),
                 });
         });
 
@@ -919,7 +883,65 @@ impl eframe::App for HvSyncApp {
     }
 }
 
-fn format_bytes(b: u64) -> String {
+/// Newest first. Shared by the Host GUI and the Guest monitor window.
+pub(crate) fn draw_activity_list(ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    if snap.activities.is_empty() {
+        ui.label(egui::RichText::new("暂无同步记录...").weak());
+    }
+    for act in snap.activities.iter().rev() {
+        ui.horizontal(|ui| {
+            ui.monospace(&act.timestamp);
+            let (dir_txt, dir_col) = match act.direction {
+                SyncDirection::HostToGuest => ("Host → VM", egui::Color32::from_rgb(56, 189, 248)),
+                SyncDirection::GuestToHost => {
+                    ("VM → Host", egui::Color32::from_rgb(168, 85, 247))
+                }
+            };
+            ui.colored_label(dir_col, dir_txt);
+            ui.label(format!("[{}]", act.profile_name));
+            ui.label(&act.action);
+            ui.monospace(&act.rel_path);
+            if act.bytes > 0 {
+                ui.label(egui::RichText::new(format_bytes(act.bytes)).small().weak());
+            }
+        });
+    }
+}
+
+/// Newest first.
+pub(crate) fn draw_log_list(ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    for log in snap.logs.iter().rev() {
+        ui.horizontal(|ui| {
+            ui.monospace(&log.timestamp);
+            let col = match log.level {
+                LogLevel::Info => egui::Color32::LIGHT_GRAY,
+                LogLevel::Warn => egui::Color32::from_rgb(245, 158, 11),
+                LogLevel::Error => egui::Color32::from_rgb(239, 68, 68),
+            };
+            ui.colored_label(col, &log.message);
+        });
+    }
+}
+
+pub(crate) fn draw_conflict_list(ui: &mut egui::Ui, snap: &EngineSnapshot) {
+    if snap.conflicts.is_empty() {
+        ui.label(egui::RichText::new("暂无并发修改冲突，一切正常。").weak());
+    }
+    for c in &snap.conflicts {
+        ui.horizontal(|ui| {
+            ui.monospace(&c.timestamp);
+            ui.colored_label(
+                egui::Color32::from_rgb(239, 68, 68),
+                format!("[{}]", c.profile_name),
+            );
+            ui.monospace(&c.rel_path);
+            ui.label("→ 备份:");
+            ui.monospace(&c.backup_path);
+        });
+    }
+}
+
+pub(crate) fn format_bytes(b: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
     const GB: f64 = MB * 1024.0;

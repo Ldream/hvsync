@@ -11,9 +11,9 @@ mod win {
     };
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        DeleteMenu, GetSystemMenu, IsIconic, IsWindowVisible, PostMessageW, SetForegroundWindow,
-        ShowWindow, MF_BYCOMMAND, SC_CLOSE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-        SW_SHOWNOACTIVATE, WM_CLOSE,
+        DeleteMenu, GetSystemMenu, IsIconic, IsWindowVisible, MessageBoxW, PostMessageW,
+        SetForegroundWindow, ShowWindow, MB_ICONERROR, MB_SETFOREGROUND, MF_BYCOMMAND, SC_CLOSE,
+        SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SW_SHOWNOACTIVATE, WM_CLOSE,
     };
 
     static CONSOLE_ALLOCATED: AtomicBool = AtomicBool::new(false);
@@ -98,6 +98,20 @@ mod win {
         Ok(())
     }
 
+    /// Modal error box for GUI-subsystem launches, which have no console to print the error to.
+    pub fn show_error_dialog(title: &str, message: &str) {
+        let title: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
+        let message: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
+        unsafe {
+            MessageBoxW(
+                std::ptr::null_mut(),
+                message.as_ptr(),
+                title.as_ptr(),
+                MB_ICONERROR | MB_SETFOREGROUND,
+            );
+        }
+    }
+
     /// Show and bring the main Win32 window to the foreground even when hidden (`SW_HIDE`) or minimized.
     pub fn show_and_focus_window(hwnd: isize) {
         if hwnd == 0 {
@@ -135,6 +149,7 @@ mod win {
     pub fn set_console_visible(_visible: bool) -> bool {
         false
     }
+    pub fn show_error_dialog(_title: &str, _message: &str) {}
     pub fn elevate_register_hv(_guid: &str) -> anyhow::Result<()> {
         anyhow::bail!("仅支持 Windows")
     }
@@ -144,7 +159,7 @@ mod win {
 
 pub use win::{
     attach_parent_console_if_needed, elevate_register_hv, request_window_close,
-    set_console_visible, show_and_focus_window,
+    set_console_visible, show_and_focus_window, show_error_dialog,
 };
 
 pub fn open_in_explorer(path: &str) {

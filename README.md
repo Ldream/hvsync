@@ -9,6 +9,7 @@
 - **Hyper-V Socket (`AF_HYPERV`) 零配置直连**：通过 VMBus 共享内存高速直传，无需配置 IP、防火墙，不怕 Hyper-V Default Switch 重启换 IP；同时保留 TCP 通道备选。
 - **Git & Worktree 友好**：强制永不同步 `.git/**/*.lock`；短防抖批处理并按安全顺序落盘 `.git/index` / `.git/HEAD`；GUI 内提供双端路径一致性提示。
 - **绿色单文件双角色**：同一个 `hvsync.exe`，宿主机双击启动图形界面+托盘，VM 内运行 `hvsync.exe guest` 启动无头后台，配置由宿主机统一热下发。
+- **可选的角色专用 exe**：同一次构建还产出 `hvsync-master.exe` / `hvsync-slave.exe` / `hvsync-slave-view-less.exe`，分别对应宿主机 GUI、VM 端只读监视窗、VM 端无界面后台。
 - **Agent 交接栅栏命令**：提供 `hvsync.exe wait` 命令，确认本机与对端所有待同步文件已 100% 原子落盘。
 - **并发冲突零丢代码**：基于 BLAKE3 轻量三向基线检测冲突，新版胜出并将旧版自动备份为 `<name>.conflict-<timestamp><ext>`。
 
@@ -50,7 +51,21 @@
 .\hvsync.exe host
 ```
 
-### 4. `git worktree` 最佳实践
+### 4. 可选：按角色拆分的三个 exe
+
+不想记子命令时，直接用角色专用的 exe。三个文件放在同一目录即可共用 `hvsync.toml` 与 `hvsync_state/`：
+
+| 可执行文件 | 运行位置 | 双击后的行为 |
+|---|---|---|
+| `hvsync-master.exe` | 宿主机 | 图形管理界面 + 同步引擎（等同 `hvsync.exe`） |
+| `hvsync-slave.exe` | VM | 只读监视窗 + 同步引擎 |
+| `hvsync-slave-view-less.exe` | VM | 无界面后台同步（等同 `hvsync.exe guest`） |
+
+- **监视窗只读**：工程映射、忽略规则、暂停与对账仍只在宿主机操作，配置始终只有一个写入方。窗口里能看到连接状态、各工程的待同步 / 累计同步 / 冲突数，以及实时动态、系统日志、冲突备份。
+- **两个 slave 二选一**：每个角色在同一登录会话内只允许一个同步引擎，重复启动会被拒绝（带界面的启动弹出提示框；`hvsync-slave-view-less.exe` 只向终端输出错误并以非零退出码结束，不会卡住开机自启或脚本）。若 `hvsync-slave-view-less.exe` 已在运行（例如开机自启），再打开 `hvsync-slave.exe` 只会挂接成监视窗，不会重复启动引擎；关闭监视窗也不影响同步。
+- **命令行等价**：`hvsync-slave-view-less.exe status` / `wait` 等同 `hvsync.exe status --role guest` / `wait --role guest`；`hvsync-master.exe status` / `wait` / `register-hv` 等同宿主机角色的对应命令。传输参数（`--tcp` / `--no-hv` 等）与 `hvsync.exe guest` 相同。
+
+### 5. `git worktree` 最佳实践
 - 若宿主机与 VM 路径完全一致（例如均映射到 `W:\workspace`），`git worktree` 可直接无缝共用；
 - 若路径不同，建议在仓库执行一次 `git config worktree.useRelativePaths true`（Git 2.48+），并将 worktree 建在工程内或统一相对目录下。
 
@@ -59,5 +74,9 @@
 ```powershell
 cargo test --workspace
 cargo build --release
-# 产物：target\release\hvsync.exe
+# 产物：
+#   target\release\hvsync.exe                   # 单文件全角色
+#   target\release\hvsync-master.exe            # 宿主机：图形界面 + 引擎
+#   target\release\hvsync-slave.exe             # VM：只读监视窗 + 引擎
+#   target\release\hvsync-slave-view-less.exe   # VM：无界面后台
 ```

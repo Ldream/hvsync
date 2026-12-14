@@ -7,6 +7,19 @@ edition.workspace = true
 name = "hvsync"
 path = "src/main.rs"
 
+# Role-specific entry points over the same code: Host GUI, Guest monitor window, Guest headless.
+[[bin]]
+name = "hvsync-master"
+path = "src/bin/hvsync-master.rs"
+
+[[bin]]
+name = "hvsync-slave"
+path = "src/bin/hvsync-slave.rs"
+
+[[bin]]
+name = "hvsync-slave-view-less"
+path = "src/bin/hvsync-slave-view-less.rs"
+
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true

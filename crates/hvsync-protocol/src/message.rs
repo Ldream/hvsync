@@ -1,4 +1,5 @@
 use crate::config::GuestProfileSpec;
+use crate::snapshot::EngineSnapshot;
 use serde::{Deserialize, Serialize};
 
 /// Threshold below which files are sent in a single message (512 KiB).
@@ -118,10 +119,12 @@ pub enum WireMessage {
     },
 }
 
-/// Local IPC messages between CLI (`hvsync status` / `hvsync wait`) and running daemon/GUI.
+/// Local IPC messages between CLI (`hvsync status` / `hvsync wait`), the monitor window and running daemon/GUI.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum IpcRequest {
     Status,
+    /// Full UI snapshot (connection, per-profile stats, activity, logs, conflicts).
+    Snapshot,
     Wait {
         /// Optional profile name or ID; None waits for all enabled profiles.
         profile: Option<String>,
@@ -133,6 +136,8 @@ pub enum IpcRequest {
 pub struct ProfileRuntimeStatus {
     pub id: String,
     pub name: String,
+    /// Directory this side syncs for the profile (host path on Host, guest path on Guest).
+    pub local_path: String,
     pub enabled: bool,
     pub paused: bool,
     pub state: String,
@@ -151,6 +156,7 @@ pub enum IpcResponse {
         peer_name: Option<String>,
         profiles: Vec<ProfileRuntimeStatus>,
     },
+    Snapshot(Box<EngineSnapshot>),
     WaitOk {
         elapsed_ms: u64,
     },
