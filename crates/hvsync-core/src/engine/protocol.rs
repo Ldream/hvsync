@@ -1,11 +1,13 @@
-use super::{ApplyOutcome, HelloInfo, IncomingTransfer, PeerMount, SessionFlow, SharedState};
+use super::{
+    ApplyOutcome, HelloInfo, IncomingTransfer, PeerMount, SessionFlow, SessionPhase, SharedState,
+};
 use crate::fs_ops::{compute_blake3, make_temp_path, safe_join, scan_directory};
 use crate::watcher::WatchBatch;
 use anyhow::anyhow;
 use hvsync_protocol::{
     config::PROTOCOL_VERSION,
     message::{PeerRole, WireMessage},
-    LogLevel,
+    retryable_error, user_error, LogLevel,
 };
 use rayon::prelude::*;
 use std::fs::{self, File};
@@ -57,8 +59,7 @@ impl SharedState {
                         return SessionFlow::Close;
                     }
                 }
-                self.session_ready = true;
-                self.data_ready = true;
+                self.session_phase = SessionPhase::Ready;
                 {
                     let mut snap = self.snapshot.write().unwrap();
                     snap.connected = true;
@@ -111,8 +112,7 @@ impl SharedState {
                     return SessionFlow::Close;
                 }
                 self.session_nonce = nonce;
-                self.session_ready = true;
-                self.data_ready = false;
+                self.session_phase = SessionPhase::AwaitingData;
                 // `connected` is only flipped once the Host accepts the proof and sends
                 // ApplyProfiles; a rejected token therefore never shows as connected.
                 self.snapshot.write().unwrap().peer_name = Some(peer_machine_name.clone());
@@ -135,7 +135,7 @@ impl SharedState {
         batch_tx: &mpsc::UnboundedSender<WatchBatch>,
         out_tx: &mpsc::Sender<WireMessage>,
     ) -> SessionFlow {
-        if !self.session_ready {
+        if !self.session_phase.session_ready() {
             return match msg {
                 WireMessage::Hello {
                     role,
@@ -180,7 +180,7 @@ impl SharedState {
                 if self.role == PeerRole::Guest {
                     let first_accept = !self.snapshot.read().unwrap().connected;
                     self.snapshot.write().unwrap().connected = true;
-                    self.data_ready = true;
+                    self.session_phase = SessionPhase::Ready;
                     if first_accept {
                         self.log(LogLevel::Info, "握手成功：宿主机已接受连接并下发工程配置");
                     }
@@ -357,7 +357,7 @@ impl SharedState {
                             let pname = prof.name.clone();
                             self.log(
                                 LogLevel::Warn,
-                                format!("[{}] 拒绝接收 {}: {}", pname, rel_path, err),
+                                format!("[{}] 拒绝接收 {}: {}", pname, rel_path, user_error(&err)),
                             );
                         }
                         self.send_file_ack(out_tx, &profile_id, &rel_path, hash, false, Some(err))
@@ -455,7 +455,7 @@ impl SharedState {
                             &rel_path,
                             hash,
                             false,
-                            Some(format!("创建目录失败: {}", e)),
+                            Some(retryable_error(format!("创建目录失败: {}", e))),
                         )
                         .await;
                         return SessionFlow::Continue;
@@ -475,7 +475,7 @@ impl SharedState {
                             &rel_path,
                             hash,
                             false,
-                            Some(format!("创建临时文件失败: {}", e)),
+                            Some(retryable_error(format!("创建临时文件失败: {}", e))),
                         )
                         .await;
                         return SessionFlow::Continue;
@@ -486,6 +486,7 @@ impl SharedState {
                     IncomingTransfer {
                         profile_id,
                         rel_path,
+                        target,
                         temp_path,
                         file,
                         hasher: blake3::Hasher::new(),
@@ -527,7 +528,7 @@ impl SharedState {
                             t.profile_id.clone(),
                             t.rel_path.clone(),
                             t.expected_hash,
-                            format!("写入临时文件失败: {}", e),
+                            retryable_error(format!("写入临时文件失败: {}", e)),
                         ));
                     } else {
                         t.hasher.update(&data);
@@ -541,7 +542,7 @@ impl SharedState {
                     }
                     self.log(
                         LogLevel::Warn,
-                        format!("大文件接收失败 ({}): {}", rel_path, err),
+                        format!("大文件接收失败 ({}): {}", rel_path, user_error(&err)),
                     );
                     self.send_file_ack(out_tx, &profile_id, &rel_path, hash, false, Some(err))
                         .await;
@@ -609,7 +610,9 @@ impl SharedState {
                                 LogLevel::Warn,
                                 format!(
                                     "[{}] 保护本地修改或删除失败，拒绝远端删除 {}: {}",
-                                    pname, rel_path, err
+                                    pname,
+                                    rel_path,
+                                    user_error(&err)
                                 ),
                             );
                         }

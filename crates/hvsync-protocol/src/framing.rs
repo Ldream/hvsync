@@ -92,12 +92,6 @@ where
     } else {
         payload
     };
-    if raw.len() > MAX_DECOMPRESSED_BYTES {
-        bail!(
-            "frame payload too large after decoding: {} bytes",
-            raw.len()
-        );
-    }
 
     let msg = bincode::options()
         .with_fixint_encoding()

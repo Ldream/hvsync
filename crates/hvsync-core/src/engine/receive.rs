@@ -8,7 +8,7 @@ use crate::state::BaselineEntry;
 use anyhow::Result;
 use hvsync_protocol::{
     message::{PeerRole, WireMessage},
-    LogLevel, SyncDirection,
+    retryable_error, user_error, LogLevel, SyncDirection,
 };
 use std::fs;
 use std::io::Write;
@@ -31,7 +31,7 @@ impl SharedState {
         data: &[u8],
         out_tx: &mpsc::Sender<WireMessage>,
     ) -> ApplyOutcome {
-        let (root, direction, matcher) = {
+        let (root, direction, matcher, local_base) = {
             let Some(prof) = self.profiles.get(profile_id) else {
                 return ApplyOutcome::Rejected("未找到同步工程映射".into());
             };
@@ -45,6 +45,7 @@ impl SharedState {
                     PeerRole::Guest => SyncDirection::HostToGuest,
                 },
                 Arc::clone(&prof.matcher),
+                prof.baseline.get(rel_path).map(|b| b.hash),
             )
         };
         let Ok(target) = safe_join(&root, rel_path) else {
@@ -64,16 +65,19 @@ impl SharedState {
             let local_hash = match compute_blake3(&target) {
                 Ok(hash) => hash,
                 Err(e) => {
-                    return ApplyOutcome::Rejected(format!(
+                    return ApplyOutcome::Rejected(retryable_error(format!(
                         "读取本地文件计算哈希失败 ({}): {}",
                         rel_path, e
-                    ));
+                    )));
                 }
             };
             if local_hash == hash {
                 // Already identical!
-                if let Some(prof) = self.profiles.get_mut(profile_id) {
-                    prof.baseline.upsert(
+                self.profiles
+                    .get_mut(profile_id)
+                    .expect("profile exists (checked above)")
+                    .baseline
+                    .upsert(
                         rel_path.to_string(),
                         BaselineEntry {
                             size: data.len() as u64,
@@ -81,17 +85,11 @@ impl SharedState {
                             hash,
                         },
                     );
-                }
                 return ApplyOutcome::Applied;
             }
 
-            let base_matches_local = self
-                .profiles
-                .get(profile_id)
-                .and_then(|p| p.baseline.get(rel_path))
-                .map(|b| b.hash == local_hash)
-                .unwrap_or(false)
-                || base_hash == Some(local_hash);
+            let base_matches_local =
+                local_base == Some(local_hash) || base_hash == Some(local_hash);
 
             if !base_matches_local {
                 // Both sides diverged. A failed backup must abort the overwrite; NEVER continue
@@ -105,16 +103,16 @@ impl SharedState {
                         match write_incoming_conflict_copy(&root, rel_path, data, mtime_ns) {
                             Ok(Some(backup_rel)) => backup_rel,
                             Ok(None) => {
-                                return ApplyOutcome::Rejected(format!(
+                                return ApplyOutcome::Rejected(retryable_error(format!(
                                     "保存远端冲突副本失败 ({}): 未生成备份",
                                     rel_path
-                                ));
+                                )));
                             }
                             Err(e) => {
-                                return ApplyOutcome::Rejected(format!(
+                                return ApplyOutcome::Rejected(retryable_error(format!(
                                     "保存远端冲突副本失败 ({}): {}",
                                     rel_path, e
-                                ));
+                                )));
                             }
                         };
                     self.record_conflict(profile_id, rel_path, &backup_rel);
@@ -124,16 +122,16 @@ impl SharedState {
                     match save_conflict_copy(&root, rel_path) {
                         Ok(Some(backup_rel)) => overwrite_backup = Some(backup_rel),
                         Ok(None) => {
-                            return ApplyOutcome::Rejected(format!(
+                            return ApplyOutcome::Rejected(retryable_error(format!(
                                 "保存本地冲突副本失败 ({}): 未生成备份",
                                 rel_path
-                            ));
+                            )));
                         }
                         Err(e) => {
-                            return ApplyOutcome::Rejected(format!(
+                            return ApplyOutcome::Rejected(retryable_error(format!(
                                 "保存本地冲突副本失败 ({}): {}",
                                 rel_path, e
-                            ));
+                            )));
                         }
                     }
                 }
@@ -149,32 +147,31 @@ impl SharedState {
         };
         let mut write_error: Option<String> = None;
         let mut applied_name: Option<String> = None;
-        {
-            let Some(prof) = self.profiles.get_mut(profile_id) else {
-                return ApplyOutcome::Rejected("工程映射在写入期间被移除".into());
-            };
-            prof.suppressor.record_write(rel_path, hash);
-            match atomic_write_bytes(&prof.root, rel_path, data, mtime_ns) {
-                Ok(()) => {
-                    prof.baseline.upsert(
-                        rel_path.to_string(),
-                        BaselineEntry {
-                            size: data.len() as u64,
-                            mtime_ns,
-                            hash,
-                        },
-                    );
-                    prof.files_synced += 1;
-                    prof.bytes_synced += data.len() as u64;
-                    applied_name = Some(prof.name.clone());
-                }
-                Err(e) => {
-                    write_error = Some(format!("写入 {} 失败: {}", rel_path, e));
-                }
+        let prof = self
+            .profiles
+            .get_mut(profile_id)
+            .expect("profile exists (checked above)");
+        prof.suppressor.record_write(rel_path, hash);
+        match atomic_write_bytes(&prof.root, rel_path, data, mtime_ns) {
+            Ok(()) => {
+                prof.baseline.upsert(
+                    rel_path.to_string(),
+                    BaselineEntry {
+                        size: data.len() as u64,
+                        mtime_ns,
+                        hash,
+                    },
+                );
+                prof.files_synced += 1;
+                prof.bytes_synced += data.len() as u64;
+                applied_name = Some(prof.name.clone());
+            }
+            Err(e) => {
+                write_error = Some(retryable_error(format!("写入 {} 失败: {}", rel_path, e)));
             }
         }
         if let Some(err) = write_error {
-            self.log(LogLevel::Error, err.clone());
+            self.log(LogLevel::Error, user_error(&err));
             return ApplyOutcome::Rejected(err);
         }
         if let Some(pname) = applied_name {
@@ -219,23 +216,22 @@ impl SharedState {
 
         let mut deleted = false;
         let mut delete_error: Option<String> = None;
-        {
-            let Some(prof) = self.profiles.get_mut(profile_id) else {
-                return Err("工程映射在删除期间被移除".into());
-            };
-            prof.suppressor.record_delete(rel_path);
-            match safe_delete_path(&prof.root, rel_path) {
-                Ok(was_deleted) => {
-                    prof.baseline.remove(rel_path);
-                    prof.baseline.remove_prefix(rel_path);
-                    if was_deleted {
-                        prof.files_synced += 1;
-                    }
-                    deleted = was_deleted;
+        let prof = self
+            .profiles
+            .get_mut(profile_id)
+            .expect("profile exists (checked above)");
+        prof.suppressor.record_delete(rel_path);
+        match safe_delete_path(&prof.root, rel_path) {
+            Ok(was_deleted) => {
+                prof.baseline.remove(rel_path);
+                prof.baseline.remove_prefix(rel_path);
+                if was_deleted {
+                    prof.files_synced += 1;
                 }
-                Err(e) => {
-                    delete_error = Some(format!("删除 {} 失败: {}", rel_path, e));
-                }
+                deleted = was_deleted;
+            }
+            Err(e) => {
+                delete_error = Some(retryable_error(format!("删除 {} 失败: {}", rel_path, e)));
             }
         }
         if let Some(err) = delete_error {
@@ -293,8 +289,8 @@ impl SharedState {
         }
         if actual != t.expected_hash {
             let _ = fs::remove_file(&t.temp_path);
-            let err = format!("大文件校验不匹配: {}", t.rel_path);
-            self.log(LogLevel::Error, err.clone());
+            let err = retryable_error(format!("大文件校验不匹配: {}", t.rel_path));
+            self.log(LogLevel::Error, user_error(&err));
             self.send_file_ack(
                 out_tx,
                 &t.profile_id,
@@ -308,82 +304,32 @@ impl SharedState {
         }
         if t.bytes_written != t.total_size {
             let _ = fs::remove_file(&t.temp_path);
-            let err = format!(
+            let err = retryable_error(format!(
                 "大文件长度不匹配: {} (期望 {}, 实际 {})",
                 t.rel_path, t.total_size, t.bytes_written
-            );
-            self.log(LogLevel::Error, err.clone());
+            ));
+            self.log(LogLevel::Error, user_error(&err));
             self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, false, Some(err))
                 .await;
             return;
         }
-        let (active, root, matcher, pname, direction) = match self.profiles.get(&t.profile_id) {
-            Some(p) => (
-                self.profile_accepts_remote(p),
-                p.root.clone(),
-                Arc::clone(&p.matcher),
-                p.name.clone(),
-                match self.role {
-                    PeerRole::Host => SyncDirection::GuestToHost,
-                    PeerRole::Guest => SyncDirection::HostToGuest,
-                },
-            ),
-            None => {
-                let _ = fs::remove_file(&t.temp_path);
-                self.send_file_ack(
-                    out_tx,
-                    &t.profile_id,
-                    &t.rel_path,
-                    actual,
-                    false,
-                    Some("未找到同步工程映射".into()),
-                )
-                .await;
-                return;
-            }
-        };
-        if !active {
-            let _ = fs::remove_file(&t.temp_path);
-            self.send_file_ack(
-                out_tx,
-                &t.profile_id,
-                &t.rel_path,
-                actual,
-                false,
-                Some("目标工程已暂停或禁用".into()),
-            )
-            .await;
-            return;
-        }
-        if matcher.is_ignored(&t.rel_path, false) {
-            let _ = fs::remove_file(&t.temp_path);
-            self.send_file_ack(
-                out_tx,
-                &t.profile_id,
-                &t.rel_path,
-                actual,
-                false,
-                Some("路径被接收端忽略规则排除".into()),
-            )
-            .await;
-            return;
-        }
-        let target = match safe_join(&root, &t.rel_path) {
-            Ok(target) => target,
-            Err(e) => {
-                let _ = fs::remove_file(&t.temp_path);
-                self.send_file_ack(
-                    out_tx,
-                    &t.profile_id,
-                    &t.rel_path,
-                    actual,
-                    false,
-                    Some(format!("非法相对路径: {}", e)),
-                )
-                .await;
-                return;
-            }
-        };
+        // Path validity, ignore rules, and enabled state were checked in FilePutStart, and any
+        // change to them bumps the profile generation checked above. Only the on-disk target type
+        // can still have changed while the chunks were arriving.
+        let prof = self
+            .profiles
+            .get(&t.profile_id)
+            .expect("profile exists (checked above)");
+        let (root, pname, direction, base_hash) = (
+            prof.root.clone(),
+            prof.name.clone(),
+            match self.role {
+                PeerRole::Host => SyncDirection::GuestToHost,
+                PeerRole::Guest => SyncDirection::HostToGuest,
+            },
+            prof.baseline.get(&t.rel_path).map(|b| b.hash),
+        );
+        let target = t.target.clone();
         if target.exists() && !target.is_file() {
             let _ = fs::remove_file(&t.temp_path);
             self.send_file_ack(
@@ -410,15 +356,18 @@ impl SharedState {
                         &t.rel_path,
                         actual,
                         false,
-                        Some(format!("读取本地文件计算哈希失败: {}", e)),
+                        Some(retryable_error(format!("读取本地文件计算哈希失败: {}", e))),
                     )
                     .await;
                     return;
                 }
             };
             if local_hash == actual {
-                if let Some(prof) = self.profiles.get_mut(&t.profile_id) {
-                    prof.baseline.upsert(
+                self.profiles
+                    .get_mut(&t.profile_id)
+                    .expect("profile exists (checked above)")
+                    .baseline
+                    .upsert(
                         t.rel_path.clone(),
                         BaselineEntry {
                             size: t.bytes_written,
@@ -426,7 +375,6 @@ impl SharedState {
                             hash: actual,
                         },
                     );
-                }
                 let _ = fs::remove_file(&t.temp_path);
                 self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, true, None)
                     .await;
@@ -434,13 +382,7 @@ impl SharedState {
                 return;
             }
 
-            let base_ok = self
-                .profiles
-                .get(&t.profile_id)
-                .and_then(|p| p.baseline.get(&t.rel_path))
-                .map(|b| b.hash == local_hash)
-                .unwrap_or(false)
-                || t.base_hash == Some(local_hash);
+            let base_ok = base_hash == Some(local_hash) || t.base_hash == Some(local_hash);
             if !base_ok {
                 // Same newest-mtime-wins policy as the small-file path. Any failed backup
                 // aborts the overwrite instead of losing the local version.
@@ -476,7 +418,7 @@ impl SharedState {
                                 &t.rel_path,
                                 actual,
                                 false,
-                                Some(format!("保存远端冲突副本失败: {}", e)),
+                                Some(retryable_error(format!("保存远端冲突副本失败: {}", e))),
                             )
                             .await;
                             return;
@@ -493,7 +435,7 @@ impl SharedState {
                                 &t.rel_path,
                                 actual,
                                 false,
-                                Some("保存本地冲突副本失败: 未生成备份".into()),
+                                Some(retryable_error("保存本地冲突副本失败: 未生成备份")),
                             )
                             .await;
                             return;
@@ -506,7 +448,7 @@ impl SharedState {
                                 &t.rel_path,
                                 actual,
                                 false,
-                                Some(format!("保存本地冲突副本失败: {}", e)),
+                                Some(retryable_error(format!("保存本地冲突副本失败: {}", e))),
                             )
                             .await;
                             return;
@@ -522,32 +464,33 @@ impl SharedState {
             "大文件接收"
         };
         let mut write_error: Option<String> = None;
-        {
-            let Some(prof) = self.profiles.get_mut(&t.profile_id) else {
-                let _ = fs::remove_file(&t.temp_path);
-                return;
-            };
-            prof.suppressor.record_write(&t.rel_path, actual);
-            match commit_temp_file(&t.temp_path, &target, t.mtime_ns) {
-                Ok(()) => {
-                    prof.baseline.upsert(
-                        t.rel_path.clone(),
-                        BaselineEntry {
-                            size: t.bytes_written,
-                            mtime_ns: t.mtime_ns,
-                            hash: actual,
-                        },
-                    );
-                    prof.files_synced += 1;
-                    prof.bytes_synced += t.bytes_written;
-                }
-                Err(e) => {
-                    write_error = Some(format!("落盘大文件 {} 失败: {}", t.rel_path, e));
-                }
+        let prof = self
+            .profiles
+            .get_mut(&t.profile_id)
+            .expect("profile exists (checked above)");
+        prof.suppressor.record_write(&t.rel_path, actual);
+        match commit_temp_file(&t.temp_path, &target, t.mtime_ns) {
+            Ok(()) => {
+                prof.baseline.upsert(
+                    t.rel_path.clone(),
+                    BaselineEntry {
+                        size: t.bytes_written,
+                        mtime_ns: t.mtime_ns,
+                        hash: actual,
+                    },
+                );
+                prof.files_synced += 1;
+                prof.bytes_synced += t.bytes_written;
+            }
+            Err(e) => {
+                write_error = Some(retryable_error(format!(
+                    "落盘大文件 {} 失败: {}",
+                    t.rel_path, e
+                )));
             }
         }
         if let Some(err) = write_error {
-            self.log(LogLevel::Error, err.clone());
+            self.log(LogLevel::Error, user_error(&err));
             self.send_file_ack(out_tx, &t.profile_id, &t.rel_path, actual, false, Some(err))
                 .await;
             return;
@@ -600,7 +543,7 @@ fn local_delete_is_safe(
         if base.is_none() && base_hash.is_none() {
             return Err("本地文件不在同步基线中".into());
         }
-        let local_hash = compute_blake3(&target).map_err(|e| e.to_string())?;
+        let local_hash = compute_blake3(&target).map_err(retryable_error)?;
         let unchanged =
             base.map(|b| b.hash == local_hash).unwrap_or(false) || base_hash == Some(local_hash);
         if !unchanged {
@@ -621,10 +564,11 @@ fn local_dir_tree_unchanged(
     rel_dir: &str,
     dir: &Path,
 ) -> std::result::Result<(), String> {
-    let entries = fs::read_dir(dir).map_err(|e| format!("读取目录 {} 失败: {}", rel_dir, e))?;
+    let entries = fs::read_dir(dir)
+        .map_err(|e| retryable_error(format!("读取目录 {} 失败: {}", rel_dir, e)))?;
     for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let file_type = entry.file_type().map_err(|e| e.to_string())?;
+        let entry = entry.map_err(retryable_error)?;
+        let file_type = entry.file_type().map_err(retryable_error)?;
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = format!("{}/{}", rel_dir, name);
         if file_type.is_symlink() {
@@ -638,7 +582,7 @@ fn local_dir_tree_unchanged(
                 // without hashing the file first.
                 return Err(format!("目录内 {} 不在同步基线中", rel));
             };
-            let local_hash = compute_blake3(&entry.path()).map_err(|e| e.to_string())?;
+            let local_hash = compute_blake3(&entry.path()).map_err(retryable_error)?;
             if base.hash != local_hash {
                 return Err(format!("目录内 {} 有未同步修改", rel));
             }
@@ -677,7 +621,6 @@ mod tests {
             files_synced: 0,
             bytes_synced: 0,
             conflicts: 0,
-            reconciling: false,
             reconcile_queued: false,
             generation: 1,
             peer_mount: PeerMount::Mounted,

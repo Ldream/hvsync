@@ -6,6 +6,21 @@ use serde::{Deserialize, Serialize};
 pub const SMALL_FILE_THRESHOLD: usize = 512 * 1024;
 /// Chunk size for streaming larger files (256 KiB).
 pub const STREAM_CHUNK_SIZE: usize = 256 * 1024;
+/// Prefix on a `FileAck` / `PathAck` error that marks a transient local condition on the
+/// receiver (locked file, antivirus scan, disk hiccup). The sender retries only these.
+pub const RETRYABLE_ERROR_PREFIX: &str = "retryable: ";
+
+/// Build an ack error that tells the sender the rejection is worth retrying.
+pub fn retryable_error(message: impl std::fmt::Display) -> String {
+    format!("{RETRYABLE_ERROR_PREFIX}{message}")
+}
+
+/// User-facing text of an ack error, with the internal retryable marker stripped for logs.
+pub fn user_error(message: &str) -> &str {
+    message
+        .strip_prefix(RETRYABLE_ERROR_PREFIX)
+        .unwrap_or(message)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PeerRole {

@@ -195,9 +195,9 @@ impl ProfileConfig {
 
     /// Check whether host and guest paths differ (relevant for git worktree absolute paths).
     pub fn has_path_mismatch(&self) -> bool {
-        let h = self.host_path.trim().replace('/', "\\").to_lowercase();
-        let g = self.guest_path.trim().replace('/', "\\").to_lowercase();
-        !h.is_empty() && !g.is_empty() && h.trim_end_matches('\\') != g.trim_end_matches('\\')
+        let h = normalize_path_identity(&self.host_path);
+        let g = normalize_path_identity(&self.guest_path);
+        !h.is_empty() && !g.is_empty() && h != g
     }
 }
 

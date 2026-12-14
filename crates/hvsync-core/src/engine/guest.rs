@@ -1,22 +1,20 @@
+use super::session::{spawn_session_io, HeartbeatOutcome, SessionHeartbeat, SessionIo};
 use super::{
-    handle_ipc_request, ControlCommand, DeferredWait, EngineRuntime, LastRx, PendingBarrier,
-    RepaintCb, SessionFlow, SharedState, SyncHandle, WaitState, HANDSHAKE_TIMEOUT, HEARTBEAT_IDLE,
-    HEARTBEAT_INTERVAL, HEARTBEAT_MISSES, OUT_QUEUE_CAPACITY, WRITE_TIMEOUT,
+    handle_ipc_request, ControlCommand, DeferredWait, EngineRuntime, RepaintCb, SessionFlow,
+    SessionPhase, SharedState, SyncHandle,
 };
 use crate::ipc::spawn_ipc_server;
 use crate::watcher::WatchBatch;
 use anyhow::{anyhow, Result};
 use hvsync_protocol::{
     config::AppConfig,
-    framing::{read_message, write_message},
     message::{PeerRole, WireMessage},
     snapshot::EngineSnapshot,
     transport::TransportStream,
     LogLevel,
 };
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 
@@ -168,64 +166,25 @@ pub fn start_guest_engine(
                 snap.peer_name = None;
             }
 
-            let (out_tx, mut out_rx) = mpsc::channel::<WireMessage>(OUT_QUEUE_CAPACITY);
-            let (msg_tx, mut msg_rx) = mpsc::unbounded_channel::<WireMessage>();
-            let (mut rd, mut wr) = tokio::io::split(stream);
-            let tx_cnt = Arc::clone(&state.tx_counter);
-            let rx_cnt = Arc::clone(&state.rx_counter);
-            let last_rx: LastRx = Arc::new(Mutex::new(Instant::now()));
-            let writer_dead = Arc::new(AtomicBool::new(false));
-            let reader_last_rx = Arc::clone(&last_rx);
-            let writer_dead_task = Arc::clone(&writer_dead);
-            let ping_reply_tx = out_tx.clone();
+            let io = spawn_session_io(
+                stream,
+                Arc::clone(&state.tx_counter),
+                Arc::clone(&state.rx_counter),
+            );
+            let mut heartbeat = SessionHeartbeat::new(&io);
+            let SessionIo {
+                out_tx,
+                mut msg_rx,
+                tasks,
+                ..
+            } = io;
 
-            let wt = tokio::spawn(async move {
-                while let Some(msg) = out_rx.recv().await {
-                    match tokio::time::timeout(WRITE_TIMEOUT, write_message(&mut wr, &msg)).await {
-                        Ok(Ok(n)) => {
-                            tx_cnt.fetch_add(n as u64, Ordering::Relaxed);
-                        }
-                        _ => {
-                            writer_dead_task.store(true, Ordering::SeqCst);
-                            break;
-                        }
-                    }
-                }
-            });
-            let rt = tokio::spawn(async move {
-                let mut peer_hello_seen = false;
-                loop {
-                    match read_message::<_, WireMessage>(&mut rd).await {
-                        Ok(Some(WireMessage::Ping { seq, sent_at_ms })) if peer_hello_seen => {
-                            rx_cnt.fetch_add(1, Ordering::Relaxed);
-                            *reader_last_rx.lock().unwrap() = Instant::now();
-                            let _ = ping_reply_tx.try_send(WireMessage::Pong { seq, sent_at_ms });
-                        }
-                        Ok(Some(msg)) => {
-                            if matches!(&msg, WireMessage::Hello { .. }) {
-                                peer_hello_seen = true;
-                            }
-                            rx_cnt.fetch_add(1, Ordering::Relaxed);
-                            *reader_last_rx.lock().unwrap() = Instant::now();
-                            if msg_tx.send(msg).is_err() {
-                                break;
-                            }
-                        }
-                        _ => break,
-                    }
-                }
-            });
-
-            state.session_ready = false;
-            state.data_ready = false;
+            state.session_phase = SessionPhase::Handshaking;
             state.session_nonce = 0;
             let mut deferred_waits: Vec<DeferredWait> = Vec::new();
             let mut should_exit = false;
             let mut session_dead = false;
-            let session_started_at = Instant::now();
             let mut handshake_confirmed = false;
-            let mut last_ping: Option<Instant> = None;
-            let mut pings_without_rx: u32 = 0;
             let mut tick = tokio::time::interval(Duration::from_millis(80));
 
             loop {
@@ -240,7 +199,7 @@ pub fn start_guest_engine(
                                     == SessionFlow::Close
                                 {
                                     session_dead = true;
-                                } else if is_apply && state.data_ready {
+                                } else if is_apply && state.session_phase.data_ready() {
                                     handshake_confirmed = true;
                                 }
                             }
@@ -251,7 +210,7 @@ pub fn start_guest_engine(
                         }
                     }
                     Some(batch) = batch_rx.recv() => {
-                        if state.data_ready {
+                        if state.session_phase.data_ready() {
                             if batch.rescan {
                                 let pname = state
                                     .profiles
@@ -280,7 +239,7 @@ pub fn start_guest_engine(
                     Some(cmd) = cmd_rx.recv() => {
                         match cmd {
                             ControlCommand::WaitSynced { profile, timeout, reply } => {
-                                if !state.data_ready {
+                                if !state.session_phase.data_ready() {
                                     let _ = reply.send(Err(anyhow!("尚未完成与宿主机的握手")));
                                 } else {
                                     deferred_waits.push((profile, Instant::now(), timeout, reply));
@@ -294,156 +253,25 @@ pub fn start_guest_engine(
                         }
                     }
                     _ = tick.tick() => {
-                        if !state.data_ready
-                            && session_started_at.elapsed() >= HANDSHAKE_TIMEOUT
-                        {
-                            state.log(LogLevel::Warn, "与宿主机的握手超时，准备重连...");
-                            session_dead = true;
-                        } else if writer_dead.load(Ordering::SeqCst) {
-                            session_dead = true;
-                        } else {
-                            let silent = last_rx.lock().unwrap().elapsed();
-                            if silent >= HEARTBEAT_IDLE {
-                                if last_ping.is_none_or(|t| t.elapsed() >= HEARTBEAT_INTERVAL) {
-                                    if pings_without_rx >= HEARTBEAT_MISSES {
-                                        session_dead = true;
-                                    } else if out_tx
-                                        .try_send(WireMessage::Ping {
-                                            seq: 0,
-                                            sent_at_ms: 0,
-                                        })
-                                        .is_ok()
-                                    {
-                                        last_ping = Some(Instant::now());
-                                        pings_without_rx += 1;
-                                    }
-                                }
-                            } else {
-                                last_ping = None;
-                                pings_without_rx = 0;
+                        match heartbeat.tick(state.session_phase.data_ready(), &out_tx) {
+                            HeartbeatOutcome::Alive => {}
+                            HeartbeatOutcome::HandshakeTimeout => {
+                                state.log(LogLevel::Warn, "与宿主机的握手超时，准备重连...");
+                                session_dead = true;
+                            }
+                            HeartbeatOutcome::WriterDead | HeartbeatOutcome::PingTimeout => {
+                                session_dead = true;
                             }
                         }
-
-                        let expired: Vec<u64> = state
-                            .pending_barriers
-                            .iter()
-                            .filter(|(_, b)| b.started.elapsed() >= b.timeout)
-                            .map(|(id, _)| *id)
-                            .collect();
-                        for bid in expired {
-                            if let Some(b) = state.pending_barriers.remove(&bid) {
-                                let _ = b.reply.send(Err(anyhow!("等待同步超时 ({:?})", b.timeout)));
-                            }
-                        }
-
-                        if state.data_ready && !session_dead {
-                            state.run_due_retries(&out_tx).await;
-                        }
-
-                        if state.data_ready && !session_dead {
-                            let barriers = std::mem::take(&mut state.incoming_barriers);
-                            let mut still_waiting = Vec::new();
-                            for (barrier_id, prof_filter) in barriers {
-                                match state.barrier_result(&prof_filter, &batch_rx) {
-                                    Some(Ok(())) => {
-                                        for p in state.profiles.values() {
-                                            p.save_baseline();
-                                        }
-                                        if out_tx
-                                            .send(WireMessage::SyncBarrierAck {
-                                                barrier_id,
-                                                ok: true,
-                                                error: None,
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            session_dead = true;
-                                            break;
-                                        }
-                                    }
-                                    Some(Err(err)) => {
-                                        if out_tx
-                                            .send(WireMessage::SyncBarrierAck {
-                                                barrier_id,
-                                                ok: false,
-                                                error: Some(err),
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            session_dead = true;
-                                            break;
-                                        }
-                                    }
-                                    None => still_waiting.push((barrier_id, prof_filter)),
-                                }
-                            }
-                            if !session_dead {
-                                state.incoming_barriers = still_waiting;
-                            }
-                        }
-
-                        if state.data_ready && !session_dead {
-                            let mut pending = std::mem::take(&mut deferred_waits);
-                            let mut remaining = Vec::new();
-                            while let Some((prof_filter, started, timeout, reply)) = pending.pop() {
-                                if started.elapsed() >= timeout {
-                                    let _ = reply.send(Err(anyhow!("等待同步超时 ({:?})", timeout)));
-                                    continue;
-                                }
-                                match state.wait_state(&prof_filter, &batch_rx) {
-                                    WaitState::NotFound => {
-                                        let _ = reply.send(Err(anyhow!(
-                                            "未找到同步工程: {}",
-                                            prof_filter.clone().unwrap_or_default()
-                                        )));
-                                    }
-                                    WaitState::Failed => {
-                                        let _ = reply.send(Err(anyhow!(
-                                            "{}",
-                                            state
-                                                .wait_failure_reason(&prof_filter)
-                                                .unwrap_or_else(|| "同步工程状态异常".into())
-                                        )));
-                                    }
-                                    WaitState::Idle if started.elapsed() >= Duration::from_millis(120) => {
-                                        let bid = state.next_barrier_id;
-                                        state.next_barrier_id += 1;
-                                        if out_tx
-                                            .send(WireMessage::SyncBarrier {
-                                                profile_id: prof_filter,
-                                                barrier_id: bid,
-                                            })
-                                            .await
-                                            .is_err()
-                                        {
-                                            let _ = reply.send(Err(anyhow!(
-                                                "同步等待期间宿主机断开连接"
-                                            )));
-                                            session_dead = true;
-                                            break;
-                                        }
-                                        state.pending_barriers.insert(
-                                            bid,
-                                            PendingBarrier {
-                                                started,
-                                                timeout,
-                                                reply,
-                                            },
-                                        );
-                                    }
-                                    _ => remaining.push((prof_filter, started, timeout, reply)),
-                                }
-                            }
-                            if session_dead {
-                                for (_, _, _, reply) in pending.into_iter().chain(remaining) {
-                                    let _ = reply.send(Err(anyhow!("同步等待期间宿主机断开连接")));
-                                }
-                            } else {
-                                deferred_waits = remaining;
-                            }
-                        }
+                        session_dead = state
+                            .run_session_tick(
+                                &out_tx,
+                                &batch_rx,
+                                &mut deferred_waits,
+                                "同步等待期间宿主机断开连接",
+                                session_dead,
+                            )
+                            .await;
                         state.sync_snapshot();
                     }
                 }
@@ -452,8 +280,9 @@ pub fn start_guest_engine(
                 }
             }
 
-            wt.abort();
-            rt.abort();
+            for t in tasks {
+                t.abort();
+            }
             state.end_session("同步等待期间宿主机断开连接");
             for (_, _, _, reply) in deferred_waits.drain(..) {
                 let _ = reply.send(Err(anyhow!("同步等待期间宿主机断开连接")));

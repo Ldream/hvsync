@@ -2,10 +2,13 @@ use super::profile::SentFile;
 use super::{
     RetryEntry, SendOutcome, SharedState, MAX_SEND_RETRIES, SEND_RETRY_BASE, SEND_RETRY_MAX,
 };
-use crate::fs_ops::{compute_blake3, metadata_mtime_ns, read_file_retry, safe_join};
+use crate::fs_ops::{compute_blake3, metadata_mtime_ns, safe_join};
 use crate::state::BaselineEntry;
 use hvsync_protocol::{
-    message::{PeerRole, WireMessage, SMALL_FILE_THRESHOLD, STREAM_CHUNK_SIZE},
+    message::{
+        user_error, PeerRole, WireMessage, RETRYABLE_ERROR_PREFIX, SMALL_FILE_THRESHOLD,
+        STREAM_CHUNK_SIZE,
+    },
     LogLevel, SyncDirection,
 };
 use std::fs::{self, File};
@@ -69,7 +72,7 @@ impl SharedState {
                     return SendOutcome::Retryable("发送删除消息失败：发送通道已关闭".into());
                 }
                 // Baseline and counters advance only when the receiver acknowledges the delete.
-                SendOutcome::Handled
+                SendOutcome::AwaitingAck
             }
             Err(e) => {
                 // A transient access error must not be mistaken for a deletion.
@@ -133,7 +136,7 @@ impl SharedState {
                 let base_hash = base_entry.map(|b| b.hash);
 
                 if size as usize <= SMALL_FILE_THRESHOLD {
-                    let data = match read_file_retry(&abs_path) {
+                    let data = match fs::read(&abs_path) {
                         Ok(data) => data,
                         Err(e) => {
                             return SendOutcome::Retryable(format!(
@@ -175,7 +178,7 @@ impl SharedState {
                             },
                         );
                     }
-                    SendOutcome::Handled
+                    SendOutcome::AwaitingAck
                 } else {
                     let mut file = match File::open(&abs_path) {
                         Ok(file) => file,
@@ -321,17 +324,18 @@ impl SharedState {
                             "发送大文件结束消息失败：发送通道已关闭".into(),
                         );
                     }
-                    SendOutcome::Handled
+                    SendOutcome::AwaitingAck
                 }
             }
         }
     }
 
-    /// Send a local path and feed transient failures into the retry queue. A successful dispatch
-    /// clears any pending retry for the path; counters advance only after the peer acknowledges.
-    /// If a forced retry (`check_echo == false`) is already pending for this path, a subsequent
-    /// watcher-triggered call (`check_echo == true`) inherits `check_echo == false` so baseline or
-    /// echo suppression cannot drop the forced resend.
+    /// Send a local path and feed transient failures into the retry queue. A retry entry stays
+    /// in place across dispatch (`due = None`) so its attempt count survives until the peer's
+    /// ack; only a success ack, a no-op, or a permanent rejection clears it. If a forced retry
+    /// (`check_echo == false`) is already pending for this path, a subsequent watcher-triggered
+    /// call (`check_echo == true`) inherits `check_echo == false` so baseline or echo suppression
+    /// cannot drop the forced resend.
     pub(super) async fn send_tracked(
         &mut self,
         profile_id: &str,
@@ -349,6 +353,11 @@ impl SharedState {
             .send_local_path(profile_id, rel_path, out_tx, effective_check_echo)
             .await
         {
+            SendOutcome::AwaitingAck => {
+                if let Some(entry) = self.retries.get_mut(&key) {
+                    entry.due = None;
+                }
+            }
             SendOutcome::Handled => {
                 self.retries.remove(&key);
             }
@@ -374,8 +383,10 @@ impl SharedState {
             self.log(
                 LogLevel::Error,
                 format!(
-                    "文件 {} 连续发送失败 {} 次，已放弃自动重试（下一次对账会再次尝试）: {}",
-                    rel_path, previous, error
+                    "路径 {} 连续同步失败 {} 次，已放弃自动重试（下一次对账会再次尝试）: {}",
+                    rel_path,
+                    previous,
+                    user_error(error)
                 ),
             );
             return;
@@ -389,7 +400,7 @@ impl SharedState {
             key,
             RetryEntry {
                 attempts,
-                due: Instant::now() + delay,
+                due: Some(Instant::now() + delay),
                 check_echo: merged_check_echo,
             },
         );
@@ -402,7 +413,7 @@ impl SharedState {
         let keys: Vec<(String, String)> = self
             .retries
             .iter()
-            .filter(|(_, entry)| entry.due <= now)
+            .filter(|(_, entry)| entry.due.is_some_and(|due| due <= now))
             .map(|(key, _)| key.clone())
             .collect();
         for key in keys {
@@ -410,16 +421,29 @@ impl SharedState {
                 self.retries.remove(&key);
                 continue;
             }
-            // Keep the attempt count while sending, but make sure the entry cannot be picked up
-            // again until this attempt finishes and either clears or reschedules it.
+            // A dispatched attempt waits for the peer's ack instead of being retried on a timer.
             let check_echo = match self.retries.get_mut(&key) {
                 Some(entry) => {
-                    entry.due = now + SEND_RETRY_MAX;
+                    entry.due = None;
                     entry.check_echo
                 }
                 None => continue,
             };
             self.send_tracked(&key.0, &key.1, out_tx, check_echo).await;
+        }
+    }
+
+    /// Clear a retry entry only when this ack answers the in-flight attempt (`due = None`). A
+    /// scheduled retry (`due = Some`) may belong to a newer local modification and must survive
+    /// an ack for the previous version.
+    fn clear_inflight_retry(&mut self, profile_id: &str, rel_path: &str) {
+        let key = (profile_id.to_string(), rel_path.to_string());
+        if self
+            .retries
+            .get(&key)
+            .is_some_and(|entry| entry.due.is_none())
+        {
+            self.retries.remove(&key);
         }
     }
 
@@ -463,15 +487,23 @@ impl SharedState {
                     prof.sent_files.remove(rel_path);
                 }
             }
+            let reason = error.unwrap_or("未知错误");
             self.log(
                 LogLevel::Warn,
                 format!(
                     "[{}] 对端拒绝接收 {}: {}",
                     pname,
                     rel_path,
-                    error.unwrap_or("未知错误")
+                    user_error(reason)
                 ),
             );
+            if reason.starts_with(RETRYABLE_ERROR_PREFIX) {
+                self.schedule_retry(profile_id, rel_path, false, reason);
+            } else {
+                // Permanent rejection, or a conflict the receiver already pushed back: drop any
+                // in-flight retry, but keep one scheduled for a newer version.
+                self.clear_inflight_retry(profile_id, rel_path);
+            }
             return;
         }
 
@@ -514,6 +546,7 @@ impl SharedState {
             prof.files_synced += 1;
             prof.bytes_synced += sent.size;
         }
+        self.clear_inflight_retry(profile_id, rel_path);
         self.record_activity(
             profile_id,
             &pname,
@@ -548,17 +581,24 @@ impl SharedState {
             )
         };
         if !ok {
+            let reason = error.unwrap_or("未知错误");
             self.log(
                 LogLevel::Warn,
                 format!(
                     "[{}] 对端拒绝删除 {}: {}",
                     pname,
                     rel_path,
-                    error.unwrap_or("未知错误")
+                    user_error(reason)
                 ),
             );
+            if reason.starts_with(RETRYABLE_ERROR_PREFIX) {
+                self.schedule_retry(profile_id, rel_path, false, reason);
+            } else {
+                self.clear_inflight_retry(profile_id, rel_path);
+            }
             return;
         }
+        self.clear_inflight_retry(profile_id, rel_path);
         let still_absent = self
             .profiles
             .get(profile_id)
@@ -579,6 +619,7 @@ impl SharedState {
 mod tests {
     use super::*;
     use hvsync_protocol::config::AppConfig;
+    use hvsync_protocol::retryable_error;
     use hvsync_protocol::snapshot::EngineSnapshot;
     use std::path::PathBuf;
     use std::sync::RwLock;
@@ -651,7 +692,6 @@ mod tests {
                 files_synced: 0,
                 bytes_synced: 0,
                 conflicts: 0,
-                reconciling: false,
                 reconcile_queued: false,
                 generation: 1,
                 peer_mount: PeerMount::Mounted,
@@ -670,7 +710,12 @@ mod tests {
             Ok(WireMessage::FilePutSmall { rel_path, .. }) => assert_eq!(rel_path, "same.txt"),
             other => panic!("expected forced FilePutSmall, got {other:?}"),
         }
-        assert!(state.retries.is_empty());
+        let entry = &state.retries[&("p1".into(), "same.txt".into())];
+        assert_eq!(entry.attempts, 1);
+        assert!(
+            entry.due.is_none(),
+            "a dispatched attempt waits for its ack"
+        );
 
         // 2. `run_due_retries` itself must preserve check_echo=false when the backoff expires.
         state.schedule_retry("p1", "same.txt", false, "locked");
@@ -678,12 +723,336 @@ mod tests {
             .retries
             .get_mut(&("p1".into(), "same.txt".into()))
             .unwrap()
-            .due = Instant::now() - Duration::from_secs(1);
+            .due = Some(Instant::now() - Duration::from_secs(1));
         state.run_due_retries(&out_tx).await;
         match out_rx.try_recv() {
             Ok(WireMessage::FilePutSmall { rel_path, .. }) => assert_eq!(rel_path, "same.txt"),
             other => panic!("expected retried FilePutSmall, got {other:?}"),
         }
-        assert!(state.retries.is_empty());
+        let entry = &state.retries[&("p1".into(), "same.txt".into())];
+        assert_eq!(entry.attempts, 2);
+        assert!(
+            entry.due.is_none(),
+            "a dispatched attempt waits for its ack"
+        );
+    }
+
+    #[test]
+    fn rejected_transfer_is_retried_but_superseded_conflict_is_not() {
+        use crate::engine::profile::ActiveProfile;
+        use crate::engine::PeerMount;
+        use crate::fs_ops::EchoSuppressor;
+        use crate::ignore_rules::IgnoreMatcher;
+        use crate::state::BaselineIndex;
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let hash = [7u8; 32];
+        let mut state = SharedState::new(
+            PeerRole::Host,
+            AppConfig::default(),
+            PathBuf::new(),
+            Arc::new(RwLock::new(EngineSnapshot::new(PeerRole::Host))),
+            Arc::new(RwLock::new(None)),
+        );
+        state.profiles.insert(
+            "p1".into(),
+            ActiveProfile {
+                id: "p1".into(),
+                name: "p1".into(),
+                root: tmp.path().to_path_buf(),
+                enabled: true,
+                paused: false,
+                debounce_ms: 40,
+                matcher: Arc::new(IgnoreMatcher::build(&[], &[]).unwrap()),
+                suppressor: Arc::new(EchoSuppressor::default()),
+                baseline: BaselineIndex::default(),
+                baseline_fingerprint: String::new(),
+                state_path: PathBuf::new(),
+                watcher: None,
+                state_label: "就绪".into(),
+                files_synced: 0,
+                bytes_synced: 0,
+                conflicts: 0,
+                reconcile_queued: false,
+                generation: 1,
+                peer_mount: PeerMount::Mounted,
+                sent_files: HashMap::new(),
+            },
+        );
+        let sent = SentFile {
+            size: 1,
+            mtime_ns: 0,
+            hash,
+            is_large: false,
+        };
+
+        state
+            .profiles
+            .get_mut("p1")
+            .unwrap()
+            .sent_files
+            .insert("a.txt".into(), sent);
+        state.handle_file_ack(
+            "p1",
+            "a.txt",
+            hash,
+            false,
+            Some(&retryable_error("落盘大文件 a.txt 失败: locked")),
+        );
+        let retry = state
+            .retries
+            .get(&("p1".into(), "a.txt".into()))
+            .expect("a transient rejection must schedule a resend");
+        assert!(
+            !retry.check_echo,
+            "the resend must bypass baseline/echo suppression"
+        );
+        let key = ("p1".to_string(), "a.txt".to_string());
+
+        // A stale success ack for the old version must not cancel a retry scheduled for a newer
+        // local modification.
+        state
+            .profiles
+            .get_mut("p1")
+            .unwrap()
+            .sent_files
+            .insert("a.txt".into(), sent);
+        state.handle_file_ack("p1", "a.txt", hash, true, None);
+        assert_eq!(
+            state.retries[&key].attempts, 1,
+            "the scheduled retry must survive the old version's success ack"
+        );
+        assert!(
+            state.retries[&key].due.is_some(),
+            "the scheduled retry must stay due"
+        );
+
+        // Once this retry is the in-flight attempt, a conflict pushback clears it.
+        state.retries.get_mut(&key).unwrap().due = None;
+
+        state
+            .profiles
+            .get_mut("p1")
+            .unwrap()
+            .sent_files
+            .insert("a.txt".into(), sent);
+        state.handle_file_ack("p1", "a.txt", hash, false, Some("冲突：接收端本地版本较新"));
+        assert!(
+            !state.retries.contains_key(&key),
+            "a conflict pushback must not schedule another resend"
+        );
+
+        // Same for a permanent rejection of the in-flight attempt.
+        state.schedule_retry("p1", "a.txt", false, "locked");
+        state.retries.get_mut(&key).unwrap().due = None;
+        state
+            .profiles
+            .get_mut("p1")
+            .unwrap()
+            .sent_files
+            .insert("a.txt".into(), sent);
+        state.handle_file_ack(
+            "p1",
+            "a.txt",
+            hash,
+            false,
+            Some("路径被接收端忽略规则排除: a.txt"),
+        );
+        assert!(
+            !state.retries.contains_key(&key),
+            "a permanent rejection must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn retryable_rejections_back_off_and_stop_after_max_attempts() {
+        use crate::engine::profile::ActiveProfile;
+        use crate::engine::PeerMount;
+        use crate::fs_ops::EchoSuppressor;
+        use crate::ignore_rules::IgnoreMatcher;
+        use crate::state::BaselineIndex;
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"payload").unwrap();
+        let hash = compute_blake3(&tmp.path().join("a.txt")).unwrap();
+        let mut state = SharedState::new(
+            PeerRole::Host,
+            AppConfig::default(),
+            PathBuf::new(),
+            Arc::new(RwLock::new(EngineSnapshot::new(PeerRole::Host))),
+            Arc::new(RwLock::new(None)),
+        );
+        state.profiles.insert(
+            "p1".into(),
+            ActiveProfile {
+                id: "p1".into(),
+                name: "p1".into(),
+                root: tmp.path().to_path_buf(),
+                enabled: true,
+                paused: false,
+                debounce_ms: 40,
+                matcher: Arc::new(IgnoreMatcher::build(&[], &[]).unwrap()),
+                suppressor: Arc::new(EchoSuppressor::default()),
+                baseline: BaselineIndex::default(),
+                baseline_fingerprint: String::new(),
+                state_path: PathBuf::new(),
+                watcher: None,
+                state_label: "就绪".into(),
+                files_synced: 0,
+                bytes_synced: 0,
+                conflicts: 0,
+                reconcile_queued: false,
+                generation: 1,
+                peer_mount: PeerMount::Mounted,
+                sent_files: HashMap::new(),
+            },
+        );
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let key = ("p1".to_string(), "a.txt".to_string());
+
+        state.send_tracked("p1", "a.txt", &out_tx, false).await;
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(WireMessage::FilePutSmall { .. })
+        ));
+        state.handle_file_ack(
+            "p1",
+            "a.txt",
+            hash,
+            false,
+            Some(&retryable_error("落盘失败: locked")),
+        );
+        assert_eq!(state.retries[&key].attempts, 1);
+
+        for expected_attempts in 2..=MAX_SEND_RETRIES {
+            let entry = state.retries.get_mut(&key).expect("retry entry stays");
+            assert_eq!(entry.attempts, expected_attempts - 1);
+            entry.due = Some(Instant::now() - Duration::from_secs(1));
+            state.run_due_retries(&out_tx).await;
+            assert!(matches!(
+                out_rx.try_recv(),
+                Ok(WireMessage::FilePutSmall { .. })
+            ));
+            let entry = state
+                .retries
+                .get(&key)
+                .expect("the in-flight attempt stays tracked");
+            assert_eq!(
+                entry.attempts,
+                expected_attempts - 1,
+                "dispatch must not reset the attempt count"
+            );
+            assert!(entry.due.is_none(), "the in-flight attempt must not be due");
+            state.handle_file_ack(
+                "p1",
+                "a.txt",
+                hash,
+                false,
+                Some(&retryable_error("落盘失败: locked")),
+            );
+            assert_eq!(state.retries[&key].attempts, expected_attempts);
+        }
+
+        // The sixth retry fails too: the queue gives up instead of looping forever.
+        state.retries.get_mut(&key).unwrap().due = Some(Instant::now() - Duration::from_secs(1));
+        state.run_due_retries(&out_tx).await;
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(WireMessage::FilePutSmall { .. })
+        ));
+        state.handle_file_ack(
+            "p1",
+            "a.txt",
+            hash,
+            false,
+            Some(&retryable_error("落盘失败: locked")),
+        );
+        assert!(!state.retries.contains_key(&key));
+        assert!(
+            state
+                .snapshot
+                .read()
+                .unwrap()
+                .logs
+                .iter()
+                .any(|l| l.message.contains("已放弃自动重试")),
+            "giving up must leave an error log"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_transient_delete_is_retried_and_cleared_on_ack() {
+        use crate::engine::profile::ActiveProfile;
+        use crate::engine::PeerMount;
+        use crate::fs_ops::EchoSuppressor;
+        use crate::ignore_rules::IgnoreMatcher;
+        use crate::state::BaselineIndex;
+        use std::collections::HashMap;
+        use std::time::Duration;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut state = SharedState::new(
+            PeerRole::Host,
+            AppConfig::default(),
+            PathBuf::new(),
+            Arc::new(RwLock::new(EngineSnapshot::new(PeerRole::Host))),
+            Arc::new(RwLock::new(None)),
+        );
+        state.profiles.insert(
+            "p1".into(),
+            ActiveProfile {
+                id: "p1".into(),
+                name: "p1".into(),
+                root: tmp.path().to_path_buf(),
+                enabled: true,
+                paused: false,
+                debounce_ms: 40,
+                matcher: Arc::new(IgnoreMatcher::build(&[], &[]).unwrap()),
+                suppressor: Arc::new(EchoSuppressor::default()),
+                baseline: BaselineIndex::default(),
+                baseline_fingerprint: String::new(),
+                state_path: PathBuf::new(),
+                watcher: None,
+                state_label: "就绪".into(),
+                files_synced: 0,
+                bytes_synced: 0,
+                conflicts: 0,
+                reconcile_queued: false,
+                generation: 1,
+                peer_mount: PeerMount::Mounted,
+                sent_files: HashMap::new(),
+            },
+        );
+        let (out_tx, mut out_rx) = mpsc::channel(8);
+        let key = ("p1".to_string(), "gone.txt".to_string());
+
+        state.send_tracked("p1", "gone.txt", &out_tx, true).await;
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(WireMessage::PathDelete { .. })
+        ));
+        state.handle_path_ack(
+            "p1",
+            "gone.txt",
+            false,
+            Some(&retryable_error("删除 gone.txt 失败: locked")),
+        );
+        assert_eq!(state.retries[&key].attempts, 1);
+
+        state.retries.get_mut(&key).unwrap().due = Some(Instant::now() - Duration::from_secs(1));
+        state.run_due_retries(&out_tx).await;
+        assert!(matches!(
+            out_rx.try_recv(),
+            Ok(WireMessage::PathDelete { .. })
+        ));
+        state.handle_path_ack("p1", "gone.txt", true, None);
+        assert!(
+            !state.retries.contains_key(&key),
+            "a successful delete ack clears the retry entry"
+        );
     }
 }

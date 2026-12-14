@@ -32,7 +32,6 @@ pub(super) struct ActiveProfile {
     pub(super) files_synced: u64,
     pub(super) bytes_synced: u64,
     pub(super) conflicts: usize,
-    pub(super) reconciling: bool,
     /// When a second reconcile is requested while one is already in flight, queue one follow-up
     /// run after the current one finishes instead of sending concurrent `ManifestRequest`s.
     pub(super) reconcile_queued: bool,
@@ -89,7 +88,6 @@ impl ActiveProfile {
             files_synced: 0,
             bytes_synced: 0,
             conflicts: 0,
-            reconciling: false,
             reconcile_queued: false,
             generation,
             peer_mount: PeerMount::Pending,
@@ -149,7 +147,6 @@ impl ActiveProfile {
             files_synced: 0,
             bytes_synced: 0,
             conflicts: 0,
-            reconciling: false,
             reconcile_queued: false,
             generation,
             peer_mount: PeerMount::Mounted,
@@ -215,7 +212,7 @@ impl ActiveProfile {
             .unwrap_or(0)
     }
 
-    pub(super) fn runtime_status(&self) -> ProfileRuntimeStatus {
+    pub(super) fn runtime_status(&self, reconciling: bool) -> ProfileRuntimeStatus {
         ProfileRuntimeStatus {
             id: self.id.clone(),
             name: self.name.clone(),
@@ -226,7 +223,7 @@ impl ActiveProfile {
                 "已禁用".into()
             } else if self.paused {
                 "已暂停".into()
-            } else if self.reconciling {
+            } else if reconciling {
                 "对账中...".into()
             } else {
                 self.state_label.clone()

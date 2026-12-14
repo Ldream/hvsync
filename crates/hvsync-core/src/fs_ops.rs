@@ -12,7 +12,6 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const ECHO_TTL: Duration = Duration::from_millis(3000);
-const RETRY_DELAYS_MS: &[u64] = &[15, 40, 100, 220, 450];
 
 /// Normalize an absolute path under `root` to a forward-slash relative path.
 pub fn normalize_rel_path(root: &Path, abs_path: &Path) -> Option<String> {
@@ -64,40 +63,9 @@ pub fn set_mtime_ns(path: &Path, mtime_ns: i64) {
     let _ = filetime::set_file_mtime(path, FileTime::from_unix_time(secs, nanos));
 }
 
-fn is_retryable_win_err(err: &std::io::Error) -> bool {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        return true;
-    }
-    #[cfg(windows)]
-    {
-        if let Some(code) = err.raw_os_error() {
-            // ERROR_ACCESS_DENIED (5), ERROR_SHARING_VIOLATION (32), ERROR_LOCK_VIOLATION (33)
-            return matches!(code, 5 | 32 | 33);
-        }
-    }
-    false
-}
-
-fn retry_io<T, F>(mut f: F) -> std::io::Result<T>
-where
-    F: FnMut() -> std::io::Result<T>,
-{
-    let mut attempt = 0;
-    loop {
-        match f() {
-            Ok(v) => return Ok(v),
-            Err(e) if is_retryable_win_err(&e) && attempt < RETRY_DELAYS_MS.len() => {
-                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
-                attempt += 1;
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Streaming BLAKE3 hash with Windows transient-lock retry.
+/// Streaming BLAKE3 hash. Transient lock failures are retried by the caller's retry queue.
 pub fn compute_blake3(path: &Path) -> Result<[u8; 32]> {
-    let hash = retry_io(|| {
+    let hash = (|| -> std::io::Result<[u8; 32]> {
         let file = File::open(path)?;
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         let mut hasher = blake3::Hasher::new();
@@ -110,14 +78,9 @@ pub fn compute_blake3(path: &Path) -> Result<[u8; 32]> {
             hasher.update(&buf[..n]);
         }
         Ok(*hasher.finalize().as_bytes())
-    })
+    })()
     .with_context(|| format!("计算 BLAKE3 失败: {}", path.display()))?;
     Ok(hash)
-}
-
-/// Read entire small file with Windows lock retry.
-pub fn read_file_retry(path: &Path) -> Result<Vec<u8>> {
-    retry_io(|| fs::read(path)).with_context(|| format!("读取文件失败: {}", path.display()))
 }
 
 /// Fast recursive directory scan that prunes ignored subtrees immediately.
@@ -222,8 +185,7 @@ pub fn commit_temp_file(tmp: &Path, target: &Path, mtime_ns: i64) -> Result<()> 
         fs::create_dir_all(parent)?;
     }
     set_mtime_ns(tmp, mtime_ns);
-    let res = retry_io(|| replace_file_atomic(tmp, target));
-    if let Err(e) = res {
+    if let Err(e) = replace_file_atomic(tmp, target) {
         let _ = fs::remove_file(tmp);
         return Err(e).with_context(|| format!("原子替换文件失败: {}", target.display()));
     }
@@ -250,19 +212,18 @@ pub fn atomic_write_bytes(root: &Path, rel_path: &str, data: &[u8], mtime_ns: i6
     commit_temp_file(&tmp, &target, mtime_ns)
 }
 
-/// Delete a file or directory tree safely with Windows lock retry.
+/// Delete a file or directory tree. Transient lock failures are retried by the caller's retry
+/// queue rather than by sleeping here.
 pub fn safe_delete_path(root: &Path, rel_path: &str) -> Result<bool> {
     let target = safe_join(root, rel_path)?;
     if !target.exists() {
         return Ok(false);
     }
-    retry_io(|| {
-        if target.is_dir() {
-            fs::remove_dir_all(&target)
-        } else {
-            fs::remove_file(&target)
-        }
-    })
+    if target.is_dir() {
+        fs::remove_dir_all(&target)
+    } else {
+        fs::remove_file(&target)
+    }
     .with_context(|| format!("删除路径失败: {}", target.display()))?;
     Ok(true)
 }
@@ -310,7 +271,8 @@ pub fn save_conflict_copy(root: &Path, rel_path: &str) -> Result<Option<String>>
     }
     let conflict_rel = unique_conflict_rel_path(root, rel_path)?;
     let dst = safe_join(root, &conflict_rel)?;
-    retry_io(|| fs::copy(&src, &dst).map(|_| ()))
+    fs::copy(&src, &dst)
+        .map(|_| ())
         .with_context(|| format!("创建冲突备份失败: {}", dst.display()))?;
     Ok(Some(conflict_rel))
 }
@@ -325,7 +287,8 @@ pub fn save_temp_conflict_copy(
 ) -> Result<String> {
     let conflict_rel = unique_conflict_rel_path(root, rel_path)?;
     let dst = safe_join(root, &conflict_rel)?;
-    retry_io(|| fs::copy(temp_path, &dst).map(|_| ()))
+    fs::copy(temp_path, &dst)
+        .map(|_| ())
         .with_context(|| format!("保存远端冲突副本失败: {}", dst.display()))?;
     set_mtime_ns(&dst, mtime_ns);
     Ok(conflict_rel)

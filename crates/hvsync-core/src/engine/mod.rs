@@ -5,6 +5,7 @@ mod protocol;
 mod receive;
 mod reconcile;
 mod send;
+mod session;
 
 pub use guest::{run_guest_daemon, start_guest_engine};
 pub use host::start_host_engine;
@@ -40,8 +41,9 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const HEARTBEAT_MISSES: u32 = 3;
 /// An accepted/connected peer must complete the Hello handshake within this time.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
-/// Overall upper bound for one full reconciliation (manifest + hash round-trip).
-const RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound for one reconciliation round-trip while *waiting on the peer* (manifest or hash
+/// response). Local scanning/hashing time is not counted, so large trees are not cancelled.
+const RECONCILE_TIMEOUT: Duration = Duration::from_secs(300);
 /// A local send that failed transiently (usually a Windows sharing violation) is retried this
 /// many times with exponential backoff before it is logged and left for the next reconciliation.
 const MAX_SEND_RETRIES: u32 = 6;
@@ -68,6 +70,27 @@ enum SessionFlow {
     Close,
 }
 
+/// Wire-session state. `AwaitingData` is the Guest after sending its Hello: the connection is
+/// authenticated enough to accept control messages but sync work must wait for `ApplyProfiles`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SessionPhase {
+    #[default]
+    Disconnected,
+    Handshaking,
+    AwaitingData,
+    Ready,
+}
+
+impl SessionPhase {
+    fn session_ready(self) -> bool {
+        matches!(self, Self::AwaitingData | Self::Ready)
+    }
+
+    fn data_ready(self) -> bool {
+        matches!(self, Self::Ready)
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WaitState {
     Idle,
@@ -78,8 +101,11 @@ enum WaitState {
 
 #[derive(Debug)]
 enum SendOutcome {
-    /// A message was queued or the path was handled (including valid no-op cases such as echo
-    /// suppression, an ignored path, or a deletion message).
+    /// A file or deletion message was queued; the peer's `FileAck`/`PathAck` retires the retry
+    /// entry for this path.
+    AwaitingAck,
+    /// Nothing that needs an acknowledgement was sent (echo suppression, ignored path,
+    /// directory creation, profile paused/disabled).
     Handled,
     /// The local file could not be read/hashed/sent right now; the caller should retry later.
     Retryable(String),
@@ -106,7 +132,10 @@ enum PeerMount {
 #[derive(Debug, Clone)]
 struct RetryEntry {
     attempts: u32,
-    due: Instant,
+    /// `None` while the dispatched attempt is waiting for the peer's ack; otherwise the next
+    /// time the path should be resent. Keeping the entry across dispatch preserves the attempt
+    /// count until the peer confirms success.
+    due: Option<Instant>,
     check_echo: bool,
 }
 
@@ -272,6 +301,7 @@ pub async fn handle_ipc_request(handle: SyncHandle, req: IpcRequest) -> IpcRespo
 struct IncomingTransfer {
     profile_id: String,
     rel_path: String,
+    target: PathBuf,
     temp_path: PathBuf,
     file: File,
     hasher: blake3::Hasher,
@@ -294,6 +324,9 @@ struct PendingReconcile {
     host_map: HashMap<String, FileMeta>,
     guest_map: HashMap<String, FileMeta>,
     host_hashes: HashMap<String, [u8; 32]>,
+    /// Paths the host asked the peer to hash. A missing hash at finalize therefore means the
+    /// file was locked/unreadable, not that the baseline fast-path skipped hashing.
+    hash_requested: HashSet<String>,
     generation: u64,
     started: Instant,
 }
@@ -320,12 +353,8 @@ struct SharedState {
     pending_barriers: HashMap<u64, PendingBarrier>,
     /// Barriers received from the peer: acknowledged only after our own local work has drained.
     incoming_barriers: Vec<(u64, Option<String>)>,
-    /// Handshake state for the current wire session.
-    session_ready: bool,
-    /// Data-plane readiness. On the Host this is true once the Guest passed authentication; on
-    /// the Guest it flips only when the Host sends the first `ApplyProfiles`, proving the proof
-    /// was accepted. Local changes and `wait` must not run before this is true.
-    data_ready: bool,
+    /// Handshake/data-plane state for the current wire session.
+    session_phase: SessionPhase,
     session_nonce: u64,
     /// Monotonic counter supplying per-profile generation numbers whenever a profile is loaded,
     /// replaced, or paused. Work tagged with an older generation is discarded without affecting
@@ -362,8 +391,7 @@ impl SharedState {
             pending_reconciles: HashMap::new(),
             pending_barriers: HashMap::new(),
             incoming_barriers: Vec::new(),
-            session_ready: false,
-            data_ready: false,
+            session_phase: SessionPhase::Disconnected,
             session_nonce: 0,
             next_generation: 1,
             retries: HashMap::new(),
@@ -395,7 +423,11 @@ impl SharedState {
         snap.profiles = self
             .profile_order
             .iter()
-            .filter_map(|id| self.profiles.get(id).map(|p| p.runtime_status()))
+            .filter_map(|id| {
+                self.profiles
+                    .get(id)
+                    .map(|p| p.runtime_status(self.is_reconciling(id)))
+            })
             .collect();
         drop(snap);
         self.notify_ui();
@@ -453,8 +485,7 @@ impl SharedState {
     /// Drop per-connection state when a wire session ends: in-flight uploads, pending
     /// reconcile hashes, received barriers, and waiters whose ack can never arrive.
     fn end_session(&mut self, reason: &str) {
-        self.session_ready = false;
-        self.data_ready = false;
+        self.session_phase = SessionPhase::Disconnected;
         self.incoming_barriers.clear();
         self.abort_incoming_transfers(None);
         self.cancel_reconciles(None);
@@ -483,24 +514,19 @@ impl SharedState {
         }
     }
 
+    /// A profile is reconciling while either half of its round-trip is outstanding; no separate
+    /// flag needs to be kept in sync with those maps.
+    fn is_reconciling(&self, profile_id: &str) -> bool {
+        self.reconcile_requests.contains_key(profile_id)
+            || self.pending_reconciles.contains_key(profile_id)
+    }
+
     fn cancel_reconciles(&mut self, profile_filter: Option<&str>) {
-        let mut ids: HashSet<String> = self
-            .reconcile_requests
-            .keys()
-            .chain(self.pending_reconciles.keys())
-            .filter(|pid| profile_filter.is_none_or(|filter| filter == pid.as_str()))
-            .cloned()
-            .collect();
-        for (pid, p) in &self.profiles {
-            if p.reconciling && profile_filter.is_none_or(|filter| filter == pid.as_str()) {
-                ids.insert(pid.clone());
-            }
-        }
-        for pid in ids {
-            self.reconcile_requests.remove(&pid);
-            self.pending_reconciles.remove(&pid);
-            if let Some(p) = self.profiles.get_mut(&pid) {
-                p.reconciling = false;
+        let selected = |pid: &String| profile_filter.is_none_or(|filter| filter == pid.as_str());
+        self.reconcile_requests.retain(|pid, _| !selected(pid));
+        self.pending_reconciles.retain(|pid, _| !selected(pid));
+        for p in self.profiles.values_mut() {
+            if profile_filter.is_none_or(|filter| filter == p.id.as_str()) {
                 p.reconcile_queued = false;
             }
         }
@@ -525,7 +551,6 @@ impl SharedState {
             self.reconcile_requests.remove(&pid);
             self.pending_reconciles.remove(&pid);
             let pname = if let Some(p) = self.profiles.get_mut(&pid) {
-                p.reconciling = false;
                 p.reconcile_queued = false;
                 p.name.clone()
             } else {
@@ -598,7 +623,7 @@ impl SharedState {
                     PeerMount::Mounted => {}
                 }
             }
-            if p.reconciling
+            if self.is_reconciling(&p.id)
                 || p.pending_events() > 0
                 || self.retries.keys().any(|(pid, _)| pid == &p.id)
             {
