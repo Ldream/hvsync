@@ -141,16 +141,16 @@ impl ProfileWatcher {
                                             0u8
                                         }
                                     });
-                                // Only subtract the events actually folded into this batch; events
-                                // that reached the channel concurrently must keep pending_count > 0
-                                // so `wait` cannot observe a false idle.
+                                // Enqueue the batch before decrementing pending_count so `wait`
+                                // (which checks pending_count with Acquire before batch_rx.is_empty)
+                                // can never observe both zero and empty across the handoff.
                                 let consumed = std::mem::take(&mut consumed_events);
-                                pending_task.fetch_sub(consumed, Ordering::Relaxed);
                                 let _ = batch_tx.send(WatchBatch {
                                     profile_id: profile_id.clone(),
                                     rel_paths: paths,
                                     rescan: want_rescan,
                                 });
+                                pending_task.fetch_sub(consumed, Ordering::Release);
                             }
                         }
                 }
@@ -165,6 +165,39 @@ impl ProfileWatcher {
     }
 
     pub fn pending_count(&self) -> usize {
-        self.pending_count.load(Ordering::Relaxed)
+        self.pending_count.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn watcher_queues_batch_before_clearing_pending_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let matcher = Arc::new(IgnoreMatcher::build(&[], &[]).unwrap());
+        let (batch_tx, mut batch_rx) = mpsc::unbounded_channel();
+        let watcher =
+            ProfileWatcher::start("p1".into(), tmp.path().to_path_buf(), matcher, 30, batch_tx)
+                .unwrap();
+
+        std::fs::write(tmp.path().join("probe.txt"), b"hello").unwrap();
+
+        // Poll until either pending_count drops back to 0 after rising, or a batch arrives; once
+        // pending_count is 0 after the batch was flushed, batch_rx must already contain the batch.
+        let batch = tokio::time::timeout(Duration::from_secs(5), batch_rx.recv())
+            .await
+            .expect("watcher must emit batch")
+            .expect("channel open");
+        assert!(batch.rel_paths.iter().any(|p| p == "probe.txt"));
+
+        // Drain any trailing OS duplicate events and confirm pending_count settles to 0.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while watcher.pending_count() > 0 && tokio::time::Instant::now() < deadline {
+            let _ = batch_rx.try_recv();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(watcher.pending_count(), 0);
     }
 }

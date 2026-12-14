@@ -58,19 +58,29 @@ pub enum WireMessage {
     /// Request full manifest of tracked files in a profile.
     ManifestRequest {
         profile_id: String,
+        reconcile_id: u64,
     },
     ManifestResponse {
         profile_id: String,
+        reconcile_id: u64,
         entries: Vec<FileMeta>,
+        /// Non-`None` when the Guest failed to scan or access the profile root; the Host must
+        /// abort the reconciliation and never infer deletions from an empty entry list.
+        error: Option<String>,
     },
     /// Request BLAKE3 hashes for specific relative paths whose (size, mtime) differ.
     HashRequest {
         profile_id: String,
+        reconcile_id: u64,
         paths: Vec<String>,
     },
     HashResponse {
         profile_id: String,
+        reconcile_id: u64,
         hashes: Vec<(String, Option<[u8; 32]>)>,
+        /// Non-`None` when the Guest could not serve the hash request (e.g. profile missing/paused
+        /// or root inaccessible).
+        error: Option<String>,
     },
     /// Request peer to push a specific file.
     FilePullRequest {

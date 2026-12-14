@@ -6,9 +6,11 @@ use std::path::{Path, PathBuf};
 pub const DEFAULT_HV_SERVICE_GUID: &str = "7f8e9a2c-4b51-4d3e-9a12-6c8f1e2b3d4a";
 pub const DEFAULT_TCP_LISTEN: &str = "0.0.0.0:24719";
 pub const DEFAULT_TCP_CONNECT: &str = "127.0.0.1:24719";
-/// Bumped to 2 when the authenticated Hello handshake was introduced, and to 3 when profile
-/// baseline path identities and explicit transfer acknowledgements were added.
-pub const PROTOCOL_VERSION: u32 = 3;
+/// Protocol version history:
+/// - 2: authenticated Hello handshake
+/// - 3: baseline path identities and explicit FileAck/PathAck/SyncBarrierAck
+/// - 4: reconcile_id and explicit error reporting on ManifestResponse/HashResponse
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Normalize a Windows path for identity comparison: separators, trailing separators and case
 /// must not make the same directory look like a different sync root.
